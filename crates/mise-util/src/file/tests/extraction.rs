@@ -249,6 +249,119 @@ fn test_extract_archive_zip() {
     assert_eq!(content, "hello world");
 }
 
+/// Directories with no entry of their own get the mode of any new directory,
+/// not the 0700 the zip crate creates them with.
+#[test]
+#[cfg(unix)]
+fn test_unzip_directories_without_entries_are_not_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("lib/app/ebin", options.unix_permissions(0o750))
+        .unwrap();
+    zip.start_file("lib/app/ebin/mod.beam", options).unwrap();
+    zip.start_file("share/doc/README", options).unwrap();
+    zip.start_file("kept/file", options).unwrap();
+    zip.start_file("win\\sub\\file", options).unwrap();
+    zip.finish().unwrap();
+
+    let dest = dir.path().join("out");
+    let kept = dest.join("kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    let reference = dir.path().join("reference");
+    std::fs::create_dir(&reference).unwrap();
+    for implicit in ["lib", "lib/app", "share", "share/doc", "win", "win/sub"] {
+        assert_eq!(mode(&dest.join(implicit)), mode(&reference), "{implicit}");
+    }
+    // Stored modes and directories that were already there are left alone.
+    assert_eq!(mode(&dest.join("lib/app/ebin")), 0o750);
+    assert_eq!(mode(&kept), 0o700);
+    assert_eq!(
+        ls(&dest).unwrap().len(),
+        4,
+        "the probe directory is removed"
+    );
+}
+
+/// An existing directory that the archive makes read-only does not keep what is
+/// created below it owner-only.
+#[test]
+#[cfg(unix)]
+fn test_unzip_directories_below_one_the_archive_makes_read_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.add_directory("parent", options.unix_permissions(0o555))
+        .unwrap();
+    zip.start_file("parent/child/file", options).unwrap();
+    zip.finish().unwrap();
+
+    let dest = dir.path().join("out");
+    let parent = dest.join("parent");
+    std::fs::create_dir_all(&parent).unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o7777;
+    let reference = dir.path().join("reference");
+    std::fs::create_dir(&reference).unwrap();
+    assert_eq!(mode(&parent.join("child")), mode(&reference));
+    assert_eq!(mode(&parent), 0o555);
+    // So the temporary directory can be removed.
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A new directory takes the default ACL of the directory it is created under,
+/// which can be stricter than the destination's.
+#[test]
+#[cfg(target_os = "linux")]
+fn test_unzip_directories_follow_the_default_acl_of_their_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    let private = dest.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    // Version 2, then `user::rwx`, `group::---` and `other::---`.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, perm) in [(0x01u16, 7u16), (0x04, 0), (0x20, 0)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    if let Err(err) = xattr::set(&private, "system.posix_acl_default", &acl) {
+        eprintln!("skipping: no default ACLs here: {err}");
+        return;
+    }
+
+    let archive = dir.path().join("tool.zip");
+    let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+    zip.start_file(
+        "private/new/deep/file",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.finish().unwrap();
+
+    unzip(&archive, &dest, &ExtractOptions::default()).unwrap();
+
+    for new in ["private/new", "private/new/deep"] {
+        let mode = dest.join(new).metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700, "{new}");
+    }
+}
+
 #[test]
 fn test_extract_archive_7z_dest_with_parent_dir() {
     use tempfile::tempdir;
@@ -748,8 +861,8 @@ fn test_reset_dir_mtime_to_now_handles_read_only_files() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("commit-graph");
     fs::write(&file, "x").unwrap();
-    let old_mtime = FileTime::from_unix_time(0, 0);
-    set_file_times(&file, old_mtime, old_mtime).unwrap();
+    let old_mtime = std::time::UNIX_EPOCH;
+    set_times(&file, Some(old_mtime), Some(old_mtime)).unwrap();
     let mut permissions = file.metadata().unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&file, permissions).unwrap();
@@ -758,7 +871,7 @@ fn test_reset_dir_mtime_to_now_handles_read_only_files() {
 
     let metadata = file.metadata().unwrap();
     assert!(metadata.permissions().readonly());
-    assert_ne!(FileTime::from_last_modification_time(&metadata), old_mtime);
+    assert_ne!(metadata.modified().unwrap(), old_mtime);
 }
 
 #[test]
@@ -918,6 +1031,197 @@ fn test_extract_archive_refuses_a_bomb() {
     );
 }
 
+/// A 7z archive of one stored file `tool`, whose header is packed with bzip2
+/// and has `padding` zero bytes after its end marker, which readers ignore.
+fn sevenz_with_padded_packed_header(padding: usize) -> Vec<u8> {
+    const COPY: &[u8] = &[0x00];
+    const BZIP2: &[u8] = &[0x04, 0x02, 0x02];
+    fn number(n: usize) -> Vec<u8> {
+        let mut number = vec![0xff];
+        number.extend((n as u64).to_le_bytes());
+        number
+    }
+    fn crc(bytes: &[u8]) -> [u8; 4] {
+        let mut crc = flate2::Crc::new();
+        crc.update(bytes);
+        crc.sum().to_le_bytes()
+    }
+    // One packed stream of `sizes.0` bytes at `pack_pos`, and one folder whose
+    // one coder unpacks it to `sizes.1` bytes.
+    fn streams_info(pack_pos: usize, coder: &[u8], sizes: (usize, usize)) -> Vec<u8> {
+        let mut info = vec![0x06];
+        info.extend(number(pack_pos));
+        info.extend([1, 0x09]);
+        info.extend(number(sizes.0));
+        info.extend([0x00, 0x07, 0x0b, 1, 0x00, 1, coder.len() as u8]);
+        info.extend(coder);
+        info.push(0x0c);
+        info.extend(number(sizes.1));
+        info.push(0x00);
+        info
+    }
+
+    let tool = b"#!/bin/sh\necho tool\n";
+    let name = "tool\0".encode_utf16().flat_map(u16::to_le_bytes);
+    let mut header = vec![0x01, 0x04];
+    header.extend(streams_info(0, COPY, (tool.len(), tool.len())));
+    header.extend([0x08, 0x00, 0x00]); // empty sub-streams info, end of streams info
+    header.extend([0x05, 1, 0x11, 11, 0x00]); // one file, and its name
+    header.extend(name);
+    header.extend([0x00, 0x00]); // end of files info, end of header
+    let unpack_size = header.len() + padding;
+    header.resize(unpack_size, 0);
+    let mut packed_header = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::best());
+    packed_header.write_all(&header).unwrap();
+    let packed_header = packed_header.finish().unwrap();
+
+    let packed_sizes = (packed_header.len(), unpack_size);
+    let mut encoded_header = vec![0x17];
+    encoded_header.extend(streams_info(tool.len(), BZIP2, packed_sizes));
+    encoded_header.push(0x00);
+    let mut start_header = Vec::new();
+    start_header.extend(((tool.len() + packed_header.len()) as u64).to_le_bytes());
+    start_header.extend((encoded_header.len() as u64).to_le_bytes());
+    start_header.extend(crc(&encoded_header));
+
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04".to_vec();
+    archive.extend(crc(&start_header));
+    archive.extend(start_header);
+    archive.extend(tool);
+    archive.extend(packed_header);
+    archive.extend(encoded_header);
+    archive
+}
+
+/// sevenz-rust2 unpacks a packed header into memory before it yields an entry,
+/// so the limit has to hold for the size the archive declares for it.
+#[test]
+fn test_7z_refuses_a_packed_header_bomb() {
+    use confique::Layer;
+
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    let extract = |archive: &Path, dest: &str| {
+        extract_archive(
+            archive,
+            &dir.path().join(dest),
+            ExtractionFormat::SevenZip,
+            &ExtractOptions::default(),
+        )
+    };
+
+    let plain_path = dir.path().join("plain.7z");
+    std::fs::write(&plain_path, sevenz_with_padded_packed_header(0)).unwrap();
+    assert_eq!(
+        inspect_7z_contents(&plain_path).unwrap(),
+        vec![("tool".to_string(), false)]
+    );
+    extract(&plain_path, "plain").unwrap();
+    assert!(dir.path().join("plain/tool").exists());
+
+    // An archive of many files, whose header sevenz-rust2 packs as 7-Zip does.
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir(&src_dir).unwrap();
+    for i in 0..32 {
+        std::fs::write(src_dir.join(format!("tool-{i}")), "hello world").unwrap();
+    }
+    let written_path = dir.path().join("written.7z");
+    sevenz_rust2::compress_to_path(&src_dir, &written_path).unwrap();
+    let written = std::fs::read(&written_path).unwrap();
+    let header_at = 32 + u64::from_le_bytes(written[12..20].try_into().unwrap()) as usize;
+    assert_eq!(written[header_at], 0x17);
+    assert_eq!(inspect_7z_contents(&written_path).unwrap().len(), 2);
+    extract(&written_path, "written").unwrap();
+    assert!(dir.path().join("written/tool-31").exists());
+
+    let bomb_path = dir.path().join("bomb.7z");
+    let bomb = sevenz_with_padded_packed_header(EXTRACT_MIN_LIMIT as usize);
+    assert!(bomb.len() < 1024);
+    std::fs::write(&bomb_path, &bomb).unwrap();
+    for result in [
+        inspect_7z_contents(&bomb_path).map(drop),
+        extract(&bomb_path, "bomb"),
+    ] {
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("extract_max_ratio"), "{err:#}");
+    }
+
+    // Without a start header sevenz-rust2 looks for a header itself.
+    let headless_path = dir.path().join("headless.7z");
+    let mut headless = bomb;
+    headless[8..32].fill(0);
+    std::fs::write(&headless_path, headless).unwrap();
+    for result in [
+        inspect_7z_contents(&headless_path).map(drop),
+        extract(&headless_path, "headless"),
+    ] {
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("no start header"), "{err:#}");
+    }
+
+    // Unlimited, the padded header is read and ignored.
+    let mut settings = mise_settings::SettingsPartial::empty();
+    settings.extract_max_ratio = Some(0);
+    crate::testing::reset_settings(Some(settings));
+    let result = extract(&bomb_path, "unlimited");
+    crate::testing::reset_settings(None);
+    result.unwrap();
+    assert!(dir.path().join("unlimited/tool").exists());
+}
+
+#[test]
+fn test_extract_budget_is_one_limit_for_all_its_archives() {
+    use confique::Layer;
+
+    let _lock = crate::testing::lock_ignoring_poison(&crate::testing::SETTINGS_LOCK);
+    let dir = tempfile::tempdir().unwrap();
+    // Two archives that each unpack to a bit over half the limit: each one
+    // is within its own limit, and the two together are not.
+    let unpack = |name: &str| {
+        let archive = dir.path().join(format!("{name}.tar.zst"));
+        let encoder = zstd::Encoder::new(File::create(&archive).unwrap(), 1).unwrap();
+        let mut builder = jdx_tar::Builder::new(encoder);
+        let mut header = jdx_tar::Header::new_gnu(EntryType::File);
+        header.set_size(EXTRACT_MIN_LIMIT / 2 + 1);
+        header.set_mode(0o755);
+        builder
+            .append_data(
+                &mut header,
+                name,
+                std::io::repeat(0).take(EXTRACT_MIN_LIMIT / 2 + 1),
+            )
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        let unpacked = dir.path().join(format!("{name}-tree"));
+        extract_archive(
+            &archive,
+            &unpacked,
+            ExtractionFormat::TarZst,
+            &ExtractOptions::default(),
+        )
+        .unwrap();
+        (archive, unpacked)
+    };
+    let (a, a_tree) = unpack("a");
+    let (b, b_tree) = unpack("b");
+
+    let mut budget = ExtractBudget::default();
+    budget.add(&a, &a_tree).unwrap();
+    let err = budget.add(&b, &b_tree).unwrap_err();
+    assert!(format!("{err:#}").contains("extract_max_ratio"), "{err:#}");
+
+    // Unlimited, the two fit.
+    let mut settings = mise_settings::SettingsPartial::empty();
+    settings.extract_max_ratio = Some(0);
+    crate::testing::reset_settings(Some(settings));
+    let mut budget = ExtractBudget::default();
+    let result = budget
+        .add(&a, &a_tree)
+        .and_then(|()| budget.add(&b, &b_tree));
+    crate::testing::reset_settings(None);
+    result.unwrap();
+}
+
 /// `unzip` relies on the zip crate holding each entry to the size its central
 /// directory record declares; summing those sizes is its whole bound.
 #[test]
@@ -948,4 +1252,188 @@ fn test_unzip_fails_an_entry_larger_than_it_declares() {
         .is_err()
     );
     assert!(dest.join("tool").metadata().map_or(0, |m| m.len()) <= 1);
+}
+
+/// A tar of `pkg/bin/tool` and a hard link to `target` at `pkg/libexec/tool`, the shape of
+/// the hard links in the pnpm release tarball.
+fn hard_link_tar(target: &str) -> Vec<u8> {
+    let mut builder = jdx_tar::Builder::new(Vec::new());
+    let contents = b"#!/bin/sh\necho tool\n";
+    let mut header = jdx_tar::Header::new_gnu(EntryType::File);
+    header.set_size(contents.len() as u64);
+    header.set_mode(0o755);
+    builder
+        .append_data(&mut header, "pkg/bin/tool", &contents[..])
+        .unwrap();
+    let mut header = jdx_tar::Header::new_gnu(EntryType::Hardlink);
+    header.set_mode(0o755);
+    builder
+        .append_link(&mut header, "pkg/libexec/tool", target)
+        .unwrap();
+    builder.into_inner().unwrap()
+}
+
+#[test]
+fn test_extract_archive_makes_hard_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("pkg.tar");
+    let dest = dir.path().join("out");
+    std::fs::write(&archive, hard_link_tar("pkg/bin/tool")).unwrap();
+    // Where the filesystem refuses hard links (Android), extraction copies instead.
+    let links_allowed = std::fs::hard_link(&archive, dir.path().join("probe")).is_ok();
+
+    extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap();
+
+    let tool = std::fs::read(dest.join("pkg/bin/tool")).unwrap();
+    assert_eq!(std::fs::read(dest.join("pkg/libexec/tool")).unwrap(), tool);
+    #[cfg(unix)]
+    if links_allowed {
+        assert_eq!(
+            std::fs::metadata(dest.join("pkg/bin/tool")).unwrap().ino(),
+            std::fs::metadata(dest.join("pkg/libexec/tool"))
+                .unwrap()
+                .ino()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = links_allowed;
+}
+
+/// The output of a hard link may already be a symlink, dangling or pointing at the target;
+/// the copy fallback replaces it rather than following it.
+#[cfg(unix)]
+#[test]
+fn test_untar_hard_link_copy_replaces_a_symlink_in_the_way() {
+    for link in ["../bin/missing", "../bin/tool"] {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(dest.join("pkg/libexec")).unwrap();
+        std::os::unix::fs::symlink(link, dest.join("pkg/libexec/tool")).unwrap();
+
+        unpack_tar(
+            hard_link_tar("pkg/bin/tool").as_slice(),
+            &dest,
+            true,
+            false,
+            u64::MAX,
+        )
+        .unwrap();
+
+        let output = dest.join("pkg/libexec/tool");
+        assert!(
+            !std::fs::symlink_metadata(&output)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{link}"
+        );
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            std::fs::read(dest.join("pkg/bin/tool")).unwrap(),
+            "{link}"
+        );
+    }
+}
+
+#[test]
+fn test_untar_copies_a_hard_link_the_filesystem_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    unpack_tar(
+        hard_link_tar("pkg/bin/tool").as_slice(),
+        &dest,
+        true,
+        false,
+        u64::MAX,
+    )
+    .unwrap();
+
+    let target = dest.join("pkg/bin/tool");
+    let copy = dest.join("pkg/libexec/tool");
+    assert_eq!(
+        std::fs::read(&copy).unwrap(),
+        std::fs::read(&target).unwrap()
+    );
+    let (target, copy) = (
+        std::fs::metadata(target).unwrap(),
+        std::fs::metadata(copy).unwrap(),
+    );
+    assert_eq!(copy.modified().unwrap(), target.modified().unwrap());
+    #[cfg(unix)]
+    {
+        assert_ne!(copy.ino(), target.ino());
+        assert_eq!(copy.mode() & 0o777, 0o755);
+    }
+}
+
+#[test]
+fn test_untar_hard_link_copy_stays_inside_the_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret"), "secret").unwrap();
+    let dest = dir.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    let err = unpack_tar(
+        hard_link_tar("../secret").as_slice(),
+        &dest,
+        true,
+        false,
+        u64::MAX,
+    )
+    .unwrap_err();
+
+    assert!(
+        format!("{err:#}").contains("hard link pkg/libexec/tool -> ../secret"),
+        "{err:#}"
+    );
+    assert!(!dest.join("pkg/libexec/tool").exists());
+}
+
+#[test]
+fn test_untar_hard_link_copies_count_against_the_extract_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("out");
+    std::fs::create_dir(&dest).unwrap();
+
+    let err = unpack_tar(
+        hard_link_tar("pkg/bin/tool").as_slice(),
+        &dest,
+        true,
+        false,
+        4,
+    )
+    .unwrap_err();
+
+    assert!(format!("{err:#}").contains("extract_max_ratio"), "{err:#}");
+}
+
+#[test]
+fn test_untar_error_names_the_hard_link_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("pkg.tar");
+    let dest = dir.path().join("out");
+    std::fs::write(&archive, hard_link_tar("pkg/bin/missing")).unwrap();
+
+    let err = extract_archive(
+        &archive,
+        &dest,
+        ExtractionFormat::Tar,
+        &ExtractOptions::default(),
+    )
+    .unwrap_err();
+
+    let err = format!("{err:#}");
+    assert!(err.contains("failed to extract tar"), "{err}");
+    assert!(
+        err.contains("hard link pkg/libexec/tool -> pkg/bin/missing"),
+        "{err}"
+    );
 }

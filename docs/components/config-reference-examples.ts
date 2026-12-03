@@ -179,11 +179,6 @@ version = "1.2.3"
 url = "https://artifacts.example.com/internal-cli-{{ version }}.tar.gz"
 headers = { Authorization = "Bearer {{ env.ARTIFACTS_TOKEN }}" }
 `,
-  "tools.<ubi:…>": toml`
-[tools."ubi:goreleaser/goreleaser"]
-version = "latest"
-exe = "goreleaser"
-`,
   "tools.<aqua:…>": toml`
 [tools]
 "aqua:BurntSushi/ripgrep" = "latest"
@@ -366,6 +361,11 @@ npm run build
 [tasks.clean]
 run = "rm -rf dist"
 run_windows = "rmdir /s /q dist"
+`,
+  "tasks.<name>.lock.name": toml`
+[tasks.build]
+run = "cargo build"
+lock = [{ name = "cpu", count = 2 }]
 `,
   "tasks.<name>.description": toml`
 [tasks.build]
@@ -872,6 +872,18 @@ postinstall = "npm install -g corepack"
 # [hooks.postinstall]
 # task = "setup"
 `,
+  "hooks.preuninstall": toml`
+[hooks]
+preuninstall = "echo 'about to remove tools'"
+`,
+  "hooks.postuninstall": toml`
+[hooks]
+postuninstall = 'echo "removed: $MISE_UNINSTALLED_TOOLS"'
+
+# or run a task:
+# [hooks.postuninstall]
+# task = "cleanup"
+`,
   watch_files: toml`
 [[watch_files]]
 patterns = ["package.json", "package-lock.json"]
@@ -950,6 +962,12 @@ monorepo_root = true
 
 [monorepo]
 config_roots = ["projects/frontend", "projects/backend", "packages/*"]
+`,
+  "monorepo.affected_ignore": toml`
+monorepo_root = true
+
+[monorepo]
+affected_ignore = ["README.md", "LICENSE", ".github/renovate.json"]
 `,
   "monorepo.path_aliases": toml`
 [monorepo.path_aliases]
@@ -1298,6 +1316,14 @@ login_shell = "zsh"
 version = "16"
 os = "linux"
 `,
+  "bootstrap.packages.<key>.names.<key>": toml`
+[bootstrap.packages.openssl]
+names = { apt = "libssl-dev" }
+`,
+  "bootstrap.packages.<key>.names": toml`
+[bootstrap.packages.openssl]
+names = { apt = "libssl-dev", dnf = "openssl-devel" }
+`,
   "bootstrap.repos": toml`
 [bootstrap.repos."~/src/mise"]
 url = "https://github.com/jdx/mise.git"
@@ -1335,6 +1361,16 @@ template = true
 owner = "root"
 group = "root"
 mode = "0644"
+`,
+  "bootstrap.files.<key>.block": toml`
+[bootstrap.files."/etc/hosts"]
+block = "127.0.0.1 dev.local"
+id = "dev"
+`,
+  "bootstrap.files.<key>.id": toml`
+[bootstrap.files."/etc/hosts"]
+block = "127.0.0.1 dev.local"
+id = "dev"
 `,
   "bootstrap.directories": toml`
 [bootstrap.directories."/srv/app"]
@@ -1380,6 +1416,54 @@ profiles = ["prod"]
 oneshot = ["migrate"]
 pull = "always"
 `,
+  "bootstrap.repeat": toml`
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+owner = "ci"
+`,
+  "bootstrap.repeat.<key>": toml`
+[bootstrap.repeat.runners]
+for_each = "{{ bootstrap.host.vars.runners | default(value=1) }}"
+
+[bootstrap.repeat.runners.directories."/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+owner = "ci"
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.macos": toml`
+[bootstrap.repeat.runners]
+for_each = 2
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.macos.launchd": toml`
+[bootstrap.repeat.runners]
+for_each = 2
+
+[bootstrap.repeat.runners.macos.launchd.daemons."ci.runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}"]
+user = "ci"
+program = "/opt/runner{% if repeat.index > 0 %}-{{ repeat.item }}{% endif %}/run.sh"
+`,
+  "bootstrap.repeat.<key>.linux": toml`
+[bootstrap.repeat.workers]
+for_each = 2
+
+[bootstrap.repeat.workers.linux.systemd.units."worker-{{ repeat.item }}"]
+exec_start = "/usr/local/bin/worker --id {{ repeat.item }}"
+`,
+  "bootstrap.repeat.<key>.linux.systemd": toml`
+[bootstrap.repeat.workers]
+for_each = 2
+
+[bootstrap.repeat.workers.linux.systemd.units."worker-{{ repeat.item }}"]
+exec_start = "/usr/local/bin/worker --id {{ repeat.item }}"
+`,
   "bootstrap.remote": toml`
 [bootstrap.remote]
 source = "."
@@ -1409,6 +1493,36 @@ user = "deploy"
 identity_file = "~/.ssh/id_ed25519"
 ssh_options = ["StrictHostKeyChecking=accept-new"]
 tags = ["ci"]
+`,
+  "bootstrap.remote.rollout": toml`
+[bootstrap.remote.rollout]
+batch_size = 1
+health_check = { local = "./scripts/runners-online.sh", timeout = "10m", interval = "15s" }
+`,
+  "bootstrap.remote.rollout.health_check": toml`
+[bootstrap.remote.rollout]
+health_check = { host = "launchctl print system/dev.mise.ci.actions-runner", timeout = "10m" }
+`,
+  "bootstrap.remote.hooks": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+post-run = { run = 'if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then gh variable set MACOS_SELF_HOSTED --body true; fi', description = "Send jobs back to the self-hosted runners" }
+`,
+  "bootstrap.remote.hooks.pre-run": toml`
+[bootstrap.remote.hooks]
+pre-run = "gh variable set MACOS_SELF_HOSTED --body false"
+`,
+  "bootstrap.remote.hooks.post-run": toml`
+[bootstrap.remote.hooks]
+post-run = 'if [ "$MISE_BOOTSTRAP_REMOTE_OUTCOME" = success ]; then gh variable set MACOS_SELF_HOSTED --body true; fi'
+`,
+  "bootstrap.remote.hooks.pre-host": toml`
+[bootstrap.remote.hooks]
+pre-host = 'echo "starting $MISE_BOOTSTRAP_REMOTE_HOST"'
+`,
+  "bootstrap.remote.hooks.post-host": toml`
+[bootstrap.remote.hooks]
+post-host = 'echo "$MISE_BOOTSTRAP_REMOTE_HOST: $MISE_BOOTSTRAP_REMOTE_OUTCOME"'
 `,
   "bootstrap.hooks": toml`
 [bootstrap.hooks]
@@ -1447,6 +1561,112 @@ uid = 1500
 group = "deploy"
 groups = ["docker"]
 comment = "Deploy user"
+`,
+  "bootstrap.ssh": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact"
+key_files = ["keys/jdx-secretive.pub", "keys/bamboo-tpm.pub"]
+
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_agent = "secretive"
+`,
+  "bootstrap.ssh.authorized_keys": toml`
+[bootstrap.ssh.authorized_keys.deploy]
+keys = ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933 ci@example"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact"                   # or "ensure", the default
+key_files = ["keys/bamboo-tpm.pub"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.keys": toml`
+[bootstrap.ssh.authorized_keys.deploy]
+keys = [
+  'from="10.0.0.0/8" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIdM/MDuMaebX95SANsoQ+GnX3Ogc4IDx6RAYmLvp933 ci@example',
+]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.key_files": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+key_files = ["keys/jdx-secretive.pub", "~/.ssh/extra.pub"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.mode": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+mode = "exact" # remove every key not declared, after a backup
+key_files = ["keys/jdx-secretive.pub"]
+`,
+  "bootstrap.ssh.authorized_keys.<key>.os": toml`
+[bootstrap.ssh.authorized_keys.jdx]
+os = ["macos"]
+key_files = ["keys/bamboo-tpm.pub"]
+`,
+  "bootstrap.ssh.config": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+user = "jdx"
+identity_agent = "~/.ssh/tpm-agent.sock"
+identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+identities_only = true
+`,
+  "bootstrap.ssh.config.<key>": toml`
+[bootstrap.ssh.config.bastion]
+hostname = "203.0.113.10"
+port = 2222
+identity_agent = "1password"
+`,
+  "bootstrap.ssh.config.<key>.hostname": toml`
+[bootstrap.ssh.config.bastion]
+hostname = "203.0.113.10"
+`,
+  "bootstrap.ssh.config.<key>.user": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+user = "jdx"
+`,
+  "bootstrap.ssh.config.<key>.identity_agent": toml`
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_agent = "secretive" # or "1password", "none", or a socket path
+`,
+  "bootstrap.ssh.config.<key>.identity_file": toml`
+[bootstrap.ssh.config."mac-ci-*"]
+identity_agent = "~/.ssh/tpm-agent.sock"
+identity_file = "~/.ssh/id_ecdsa_tpm.pub"
+`,
+  "bootstrap.ssh.config.<key>.os": toml`
+[bootstrap.ssh.config."*"]
+os = ["macos"]
+identity_agent = "secretive"
+`,
+  "bootstrap.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>": toml`
+[bootstrap.tools.mise-ci]
+tools = { node = ["22", "24"] }
+env = { MISE_DATA_DIR = "/opt/mise-ci/mise" }
+`,
+  "bootstrap.tools.<account>.tools": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1", "rust[profile=minimal]" = "stable" }
+`,
+  "bootstrap.tools.<account>.tools.<tool>": toml`
+[bootstrap.tools.mise-ci.tools]
+node = ["22", "24"]
+`,
+  "bootstrap.tools.<account>.env": toml`
+[bootstrap.tools.mise-ci]
+tools = { rust = "1.91.1" }
+env = { CARGO_HOME = "/opt/mise-ci/cargo", RUSTUP_HOME = "/opt/mise-ci/rustup" }
+`,
+  "bootstrap.tools.<account>.env.<NAME>": toml`
+[bootstrap.tools.mise-ci.env]
+CARGO_HOME = "/opt/mise-ci/cargo"
+`,
+  "bootstrap.tools.<account>.mise": toml`
+[bootstrap.tools.mise-ci]
+tools = { "rust[components=rustfmt,clippy]" = "stable" }
+mise = "/usr/local/libexec/mise"
 `,
   "bootstrap.apt": toml`
 [bootstrap.apt.sources.docker]
@@ -1498,85 +1718,122 @@ my-org = "https://github.com/my-org/homebrew-tools.git"
 my-org = "https://github.com/my-org/homebrew-tools.git"
 `,
   "bootstrap.macos": toml`
-[bootstrap.macos.dock]
+[bootstrap.macos.launchd.agents.backup]
+program = "/usr/local/bin/backup"
+start_interval = 3600
+`,
+  "bootstrap.settings": toml`
+[bootstrap.settings.macos.dock]
+autohide = true
+
+[bootstrap.settings.omarchy.appearance]
+blur = true
+`,
+  "bootstrap.settings.git": toml`
+[bootstrap.settings.git]
+init.defaultBranch = "main"
+pull.rebase = true
+safe.directory = ["/srv/app", "/srv/web"]
+
+[bootstrap.settings.git.user]
+email = "me@example.com"
+`,
+  "bootstrap.settings.git.<key>": toml`
+[bootstrap.settings.git]
+init.defaultBranch = "main"   # a string, a boolean or an integer
+safe.directory = ["/srv/app"] # every value of a key Git allows more than once
+`,
+  "bootstrap.settings.git.<key>.<key>": toml`
+[bootstrap.settings.git.user]
+email = "me@example.com"
+
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
+  "bootstrap.settings.git.<key>.<key>.<key>": toml`
+[bootstrap.settings.git.url."git@github.com:"]
+insteadOf = "https://github.com/"
+`,
+  "bootstrap.settings.macos": toml`
+[bootstrap.settings.macos.dock]
 autohide = true
 orientation = "left"
 tilesize = 48
 
-[bootstrap.macos.finder]
+[bootstrap.settings.macos.finder]
 show_pathbar = true
 preferred_view_style = "column"
 
-[bootstrap.macos.keyboard]
+[bootstrap.settings.macos.keyboard]
 key_repeat = 2
 initial_key_repeat = 15
 
-[bootstrap.macos.trackpad]
+[bootstrap.settings.macos.trackpad]
 tap_to_click = true
 `,
-  "bootstrap.macos.dock": toml`
-[bootstrap.macos.dock]
+  "bootstrap.settings.macos.dock": toml`
+[bootstrap.settings.macos.dock]
 apps = ["/Applications/Safari.app", "~/Applications/Zed.app"]
 autohide = true
 orientation = "left"
 tilesize = 48
 show_recents = false
 `,
-  "bootstrap.macos.finder": toml`
-[bootstrap.macos.finder]
+  "bootstrap.settings.macos.finder": toml`
+[bootstrap.settings.macos.finder]
 show_all_files = true
 show_pathbar = true
 show_status_bar = true
 preferred_view_style = "column"
 `,
-  "bootstrap.macos.keyboard": toml`
-[bootstrap.macos.keyboard]
+  "bootstrap.settings.macos.keyboard": toml`
+[bootstrap.settings.macos.keyboard]
 key_repeat = 2
 initial_key_repeat = 15
 press_and_hold = false
 automatic_capitalization = false
 `,
-  "bootstrap.macos.trackpad": toml`
-[bootstrap.macos.trackpad]
+  "bootstrap.settings.macos.trackpad": toml`
+[bootstrap.settings.macos.trackpad]
 tap_to_click = true
 three_finger_drag = true
 `,
-  "bootstrap.macos.defaults": toml`
-[bootstrap.macos.defaults."com.apple.screencapture"]
+  "bootstrap.settings.macos.defaults": toml`
+[bootstrap.settings.macos.defaults."com.apple.screencapture"]
 location = "~/Screenshots"
 type = "png"
 
-[bootstrap.macos.defaults.NSGlobalDomain]
+[bootstrap.settings.macos.defaults.NSGlobalDomain]
 AppleShowAllExtensions = true
 NSAutomaticQuoteSubstitutionEnabled = false
 `,
-  "bootstrap.macos.defaults.<key>": toml`
-[bootstrap.macos.defaults."com.apple.screencapture"]
+  "bootstrap.settings.macos.defaults.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.screencapture"]
 location = "~/Screenshots"
 type = "png"
 disable-shadow = true
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.finder".FXInfoPanesExpanded]
+  "bootstrap.settings.macos.defaults.<key>.<key>.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.finder".FXInfoPanesExpanded]
 General = true
 Preview = false
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64"]
+  "bootstrap.settings.macos.defaults.<key>.<key>.<key>.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64"]
 enabled = false
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64".value]
+  "bootstrap.settings.macos.defaults.<key>.<key>.<key>.<key>.<key>": toml`
+[bootstrap.settings.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64".value]
 parameters = [32, 49, 1048576]
 type = "standard"
 `,
-  "bootstrap.macos.defaults_entries": toml`
-[[bootstrap.macos.defaults_entries]]
+  "bootstrap.settings.macos.defaults_entries": toml`
+[[bootstrap.settings.macos.defaults_entries]]
 domain = "com.apple.finder"
 key = "FXPreferredViewStyle"
 value = "clmv"
 
-[[bootstrap.macos.defaults_entries]]
+[[bootstrap.settings.macos.defaults_entries]]
 domain = "com.apple.dock"
 key = "persistent-apps"
 host = "current"
@@ -1612,10 +1869,44 @@ weekday = 1
 hour = 2
 minute = 30
 `,
-  "bootstrap.macos.login_items": toml`
-[bootstrap.macos.login_items]
+  "bootstrap.macos.launchd.daemons": toml`
+[bootstrap.macos.launchd.daemons.runner]
+user = "_runner"
+program = "/opt/runner/run.sh"
+run_at_load = true
+keep_alive = true
+`,
+  "bootstrap.macos.launchd.daemons.<name>": toml`
+# load only once /opt/runner/.runner exists
+[bootstrap.macos.launchd.daemons.runner]
+user = "_runner"
+group = "staff"
+program = "/opt/runner/run.sh"
+working_directory = "/opt/runner"
+run_at_load = true
+keep_alive = true
+stdout_path = "/opt/runner/log/runner.log"
+requires_paths = ["/opt/runner/.runner"]
+`,
+  "bootstrap.settings.macos.login_items": toml`
+[bootstrap.settings.macos.login_items]
 apps = ["/Applications/Rectangle.app", "~/Applications/Raycast.app"]
 exclusive = false
+`,
+  "bootstrap.macos.firewall": toml`
+[bootstrap.macos.firewall]
+stealth_mode = true
+allow_signed_downloaded = false
+
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"/Applications/Example.app" = "block"
+`,
+  "bootstrap.macos.firewall.apps": toml`
+[bootstrap.macos.firewall.apps]
+"/opt/homebrew/bin/node" = "allow"
+"~/bin/dev-server" = "block"
+"/Applications/Old.app" = "absent"
 `,
   "bootstrap.linux": toml`
 [bootstrap.linux.firewall]
@@ -1727,10 +2018,10 @@ run = [{ task = "test", env = { CI = "1" } }]
 [tasks.ci]
 run = [{ tasks = ["lint", "test"] }, "echo done"]
 `,
-  "bootstrap.macos.defaults.<key>.<key>.<key>.<key>.<key>.<key>": toml`
-[bootstrap.macos.defaults."com.apple.symbolichotkeys".AppleSymbolicHotKeys."64".value]
-parameters = [32, 49, 1048576]
-type = "standard"
+  "tasks.<name>.run.parallel": toml`
+# Run these scripts in parallel, then the next entry
+[tasks.check]
+run = [{ parallel = ["cargo fmt --check", "cargo clippy"] }, "cargo test"]
 `,
 };
 
@@ -1815,7 +2106,6 @@ const platformOptions: Record<
     linux: '"tool-*-linux-amd64.tar.gz"',
     macos: '"tool-*-darwin-arm64.tar.gz"',
   },
-  ubi: { repository: "owner/tool", key: "bin_path", linux: '"bin"' },
   http: {
     repository: "my-tool",
     key: "url",

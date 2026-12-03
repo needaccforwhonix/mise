@@ -33,6 +33,21 @@ pub fn in_tests() -> bool {
     cfg!(test) || active()
 }
 
+/// The directory under `base` for a test harness to use as this process's home
+/// directory.
+///
+/// nextest runs every test in its own process and gives each running test a
+/// slot number that no other running test holds. Each slot has its own
+/// directory, so tests that run at the same time do not share one. Without
+/// nextest there is one process, and it uses slot 0.
+pub fn slot_home(base: &Path) -> PathBuf {
+    let slot = std::env::var("NEXTEST_TEST_GLOBAL_SLOT")
+        .ok()
+        .filter(|slot| !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| "0".to_string());
+    base.join(slot)
+}
+
 /// The home directory the test harness chose, if it is running.
 pub fn home() -> Option<&'static Path> {
     HOME.get().map(PathBuf::as_path)
@@ -133,13 +148,15 @@ pub(crate) static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) fn reset_settings(overrides: Option<mise_settings::SettingsPartial>) {
     use confique::{Config, Layer};
-    let mut overrides = overrides.unwrap_or_else(mise_settings::SettingsPartial::empty);
-    overrides
-        .lockfile_mode
-        .get_or_insert_with(|| "merge".into());
+    let overrides = overrides.unwrap_or_else(mise_settings::SettingsPartial::empty);
+    // Below the environment, like the `settings.toml` defaults.
+    let mut fallback = mise_settings::SettingsPartial::empty();
+    fallback.lockfile_mode = Some("merge".into());
+    // Earlier sources win, so a test's own setting beats `MISE_*`.
     let builder = mise_settings::Settings::builder()
+        .layer(overrides)
         .env()
-        .preloaded(overrides);
+        .layer(fallback);
     mise_settings::store(std::sync::Arc::new(builder.load().unwrap()));
 }
 
@@ -152,9 +169,7 @@ fn load_test_defaults() -> eyre::Result<std::sync::Arc<mise_settings::Settings>>
     let mut partial = mise_settings::SettingsPartial::empty();
     partial.lockfile_mode = Some("merge".into());
     Ok(std::sync::Arc::new(
-        mise_settings::Settings::builder()
-            .preloaded(partial)
-            .load()?,
+        mise_settings::Settings::builder().layer(partial).load()?,
     ))
 }
 

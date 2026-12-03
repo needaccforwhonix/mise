@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use eyre::{Result, eyre};
 
 use crate::backend::platform_target::PlatformTarget;
+use crate::backend::static_helpers::resolve_lock_url;
 use crate::config::{CompilePurpose, Settings, SettingsExt};
 use crate::github;
 use crate::http::HTTP_FETCH;
@@ -166,6 +167,57 @@ impl RubyPlugin {
             .replace("{arch}", arch)
     }
 
+    /// Whether a locked URL is the precompiled archive of `version` for `platform`.
+    ///
+    /// `lock_info` records the source tarball instead when no precompiled build
+    /// exists, so a locked URL is not always an archive to install as it is.
+    #[cfg(not(windows))]
+    pub(super) fn is_precompiled_archive_url(
+        &self,
+        url: &str,
+        version: &str,
+        platform: &str,
+    ) -> bool {
+        let settings = Settings::get();
+        let source = &settings.ruby.precompiled_url;
+        if source.contains("://") {
+            // mise.lock records the URL without the login the template can carry.
+            crate::backend::static_helpers::is_lock_url(
+                Some(url),
+                &self.render_precompiled_url(source, version, platform),
+            )
+        } else {
+            // Release assets are matched by this name (`find_precompiled_asset_in_repo`).
+            // The install names the download after the URL's last segment, so
+            // that is the part compared, query and fragment included.
+            url.rsplit('/').next() == Some(format!("ruby-{version}.{platform}.tar.gz").as_str())
+        }
+    }
+
+    /// A locked precompiled `url` as it is downloaded. mise.lock records it without
+    /// the login a `ruby.precompiled_url` template carries, so the template's login
+    /// goes back on when the URL is on the template's server.
+    #[cfg(not(windows))]
+    pub(super) fn precompiled_download_url(
+        &self,
+        url: String,
+        version: &str,
+        platform: &str,
+    ) -> String {
+        let settings = Settings::get();
+        let source = &settings.ruby.precompiled_url;
+        if !source.contains("://") {
+            return url;
+        }
+        let template = self.render_precompiled_url(source, version, platform);
+        match (url::Url::parse(&url), url::Url::parse(&template)) {
+            (Ok(locked), Ok(base)) if !base.username().is_empty() || base.password().is_some() => {
+                crate::backend::static_helpers::with_login_of(locked, &base).to_string()
+            }
+            _ => url,
+        }
+    }
+
     /// Extract the build revision tag from existing lock_platforms URLs.
     ///
     /// URLs look like: `.../releases/download/3.3.11-1/ruby-3.3.11...`
@@ -234,7 +286,7 @@ impl RubyPlugin {
                 Ok(r) => r,
                 Err(err) => {
                     debug!("locked build revision {tag} not found, finding latest: {err}");
-                    match github::get_release_with_build_revision_status(
+                    match github::get_release_including_prereleases_with_build_revision_status(
                         repo,
                         version,
                         use_versions_host,
@@ -256,8 +308,12 @@ impl RubyPlugin {
                 }
             }
         } else {
-            match github::get_release_with_build_revision_status(repo, version, use_versions_host)
-                .await
+            match github::get_release_including_prereleases_with_build_revision_status(
+                repo,
+                version,
+                use_versions_host,
+            )
+            .await
             {
                 Ok((r, found_build_revision)) => {
                     if requires_build_revision && !found_build_revision {
@@ -292,6 +348,73 @@ impl RubyPlugin {
         Ok(None)
     }
 
+    /// The older build revision of `version` whose archive has the checksum a lockfile
+    /// pinned without a URL, which safe mode does to a project lockfile. The newest build
+    /// is not the one pinned once a later revision is published, and the pinned archive
+    /// is still there. `newest_url` is the newest build's, naming the revision to start
+    /// below.
+    pub(super) async fn find_precompiled_asset_by_checksum(
+        &self,
+        version: &str,
+        platform: &str,
+        newest_url: &str,
+        checksum: &str,
+    ) -> Option<(String, Option<String>)> {
+        let repo = &Settings::get().ruby.precompiled_url;
+        if repo.contains("://") {
+            return None;
+        }
+        let repo_url = format!("https://github.com/{repo}");
+        let newest = crate::backend::release_tag_from_download_url(newest_url, &repo_url)?;
+        let (_, Some(newest_revision)) = Self::split_build_revision_tag(&newest) else {
+            return None;
+        };
+        let use_versions_host = Self::use_versions_host_for_precompiled_source(repo);
+        let name = format!("ruby-{version}.{platform}.tar.gz");
+        for revision in (1..newest_revision).rev() {
+            let tag = format!("{version}-{revision}");
+            let Ok(release) =
+                github::get_release_with_versions_host(repo, &tag, use_versions_host).await
+            else {
+                continue;
+            };
+            if let Some(asset) = release
+                .assets
+                .iter()
+                .find(|a| a.name == name && a.digest.as_deref() == Some(checksum))
+            {
+                debug!("ruby {version} is pinned by checksum to build revision {tag}");
+                return Some((asset.browser_download_url.clone(), asset.digest.clone()));
+            }
+        }
+        None
+    }
+
+    /// `resolved`, the newest precompiled build, unless `tv`'s lockfile entry for
+    /// `platform_key` pins another build by checksum alone: then that build, or `None`
+    /// when no build has that checksum.
+    pub(super) async fn prefer_locked_checksum(
+        &self,
+        tv: &ToolVersion,
+        platform_key: &str,
+        platform: &str,
+        resolved: (String, Option<String>),
+    ) -> Option<(String, Option<String>)> {
+        let Some(locked) = tv
+            .lock_platforms
+            .get(platform_key)
+            .filter(|pi| pi.url.is_none())
+            .and_then(|pi| pi.checksum.as_deref())
+        else {
+            return Some(resolved);
+        };
+        if resolved.1.as_deref().is_none_or(|c| c == locked) {
+            return Some(resolved);
+        }
+        self.find_precompiled_asset_by_checksum(&tv.version, platform, &resolved.0, locked)
+            .await
+    }
+
     /// Resolve precompiled binary URL and checksum for a given version and platform
     pub(super) async fn resolve_precompiled_url(
         &self,
@@ -324,6 +447,7 @@ impl RubyPlugin {
         pr: &dyn crate::ui::progress_report::SingleReport,
         tarball_path: &std::path::Path,
         version: &str,
+        url: &str,
     ) -> Result<bool> {
         let settings = Settings::get();
 
@@ -353,12 +477,24 @@ impl RubyPlugin {
             }
         };
 
+        // The release `version` was built in is tagged `version`, or a build
+        // revision of it. `url` names that tag but comes from the API, which
+        // can't vouch for itself, so no other tag in it counts.
+        let mut tags = vec![version.to_string()];
+        let repo_url = format!("https://github.com/{source}");
+        if let Some(tag) = crate::backend::release_tag_from_download_url(url, &repo_url)
+            && Self::is_build_revision_tag(version, &tag)
+        {
+            tags.push(tag);
+        }
+
         pr.set_message("verify GitHub artifact attestations".to_string());
 
         match crate::github::sigstore::verify_attestation(
             tarball_path,
             owner,
             repo,
+            &tags,
             None, // Accept any workflow from repo
             None,
             Self::use_versions_host_for_precompiled_source(source),
@@ -453,33 +589,63 @@ impl RubyPlugin {
             && let Some((url, mut checksum)) = {
                 let locked_build_revision =
                     Self::extract_build_revision_from_lock_platforms(tv, &tv.version);
-                self.resolve_precompiled_url(
-                    &tv.version,
-                    &platform,
-                    locked_build_revision.as_deref(),
-                )
-                .await?
+                let resolved = self
+                    .resolve_precompiled_url(
+                        &tv.version,
+                        &platform,
+                        locked_build_revision.as_deref(),
+                    )
+                    .await?;
+                let key = target.to_key();
+                // A checksum-only entry (safe mode keeps no URL) pins a build. Only that
+                // build, with a digest that proves it, may replace the entry: anything
+                // else, such as a newer build or the source tarball, would re-pin it.
+                let pinned = tv
+                    .lock_platforms
+                    .get(&key)
+                    .filter(|pi| pi.url.is_none() && pi.checksum.is_some());
+                match (pinned, resolved) {
+                    (Some(pinned), resolved) => {
+                        let found = match resolved {
+                            Some(r) => self.prefer_locked_checksum(tv, &key, &platform, r).await,
+                            None => None,
+                        };
+                        match found {
+                            Some(found) if found.1.is_some() => Some(found),
+                            _ => return Ok(pinned.clone()),
+                        }
+                    }
+                    (None, resolved) => resolved,
+                }
             }
         {
             // Detect provenance for precompiled binaries
             let mut provenance = self.detect_precompiled_provenance();
             if provenance.is_some() {
-                let artifact =
-                    crate::lockfile::generate::download_for_verification(&url, &mut checksum)
-                        .await?;
+                let artifact = crate::lockfile::generate::download_for_verification(
+                    &tv.request,
+                    &url,
+                    &mut checksum,
+                )
+                .await?;
                 if !self
                     .verify_github_artifact_attestations(
                         &crate::ui::progress_report::QuietReport::new(),
                         &artifact.path().join("artifact"),
                         &tv.version,
+                        &url,
                     )
                     .await?
                 {
                     provenance = None;
                 }
             }
+            // A `ruby.precompiled_url` template can carry a login.
+            let download_url = crate::lockfile::LoginUrl::of(&url);
+            let url = resolve_lock_url(&url, None, &mut checksum).await?;
             return Ok(PlatformInfo {
                 url: Some(url),
+                download_url,
                 checksum,
                 provenance,
                 ..Default::default()
@@ -487,7 +653,19 @@ impl RubyPlugin {
         }
 
         // Default: source tarball
-        match self.get_ruby_download_info(&tv.version).await? {
+        let info = self.get_ruby_download_info(&tv.version).await?;
+        // A checksum-only entry pins a build; a source tarball with another checksum
+        // is not it, so the entry stays as it is.
+        if let Some((_, checksum)) = &info
+            && let Some(pinned) = tv
+                .lock_platforms
+                .get(&target.to_key())
+                .filter(|pi| pi.url.is_none() && pi.checksum.is_some())
+            && pinned.checksum.as_deref() != Some(checksum.as_str())
+        {
+            return Ok(pinned.clone());
+        }
+        match info {
             Some((url, checksum)) => Ok(PlatformInfo {
                 url: Some(url),
                 checksum: Some(checksum),

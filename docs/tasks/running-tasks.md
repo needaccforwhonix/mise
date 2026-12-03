@@ -22,8 +22,9 @@ mise run build
 
 ### `mise run` shorthand {#mise-run-shorthand}
 
-`mise run build`, `mise r build`, `mise tasks run build`, and `mise build` all
-run the `build` task. The last form works only while the task name does not
+`mise run build`, `mise r build`, `mise tasks run build`, and
+`mise build`<!-- cli: skip --> all run the `build` task. The last form works
+only while the task name does not
 match a mise command, and a later mise release can add a command with that
 name, so write `mise run build` in scripts and documentation. For interactive
 use, a shell alias such as `alias mr='mise run'` saves typing.
@@ -51,6 +52,35 @@ mise run build arg1 arg2 ::: test arg3 arg4
 ```
 
 The tasks run in parallel unless one depends on another.
+
+To pick the tasks from a menu instead of typing them, use `--multi`. It opens
+the task selector as a checklist: Space checks a task, `/` filters, and Enter
+runs the checked tasks as if they were named with `:::`. It needs an interactive
+terminal.
+
+```sh
+mise run --multi
+```
+
+The selector also lists global tasks: those defined in the global config, such as
+`~/.config/mise/config.toml`, and executable tasks in `~/.config/mise/tasks`.
+`--no-global` leaves them out so a project's own tasks stand alone, and
+`--global` lists only them. Both work with `--all` and `--multi`.
+
+```sh
+mise run --no-global
+```
+
+`mise tasks ls` takes the same `--no-global` and `--global` flags. To leave
+global tasks out of `mise tasks ls` by default, set
+[`task.ls_global`](/configuration/settings.html#task.ls_global) to `false`;
+`mise tasks ls --include-global` lists them again for one run. The setting
+changes only that listing, not the selector or completions.
+
+```toml
+[settings]
+task.ls_global = false
+```
 
 ## Select tasks by name
 
@@ -127,7 +157,7 @@ run = "./e2e/run"
 ```sh
 mise run --tag lint                # clippy and shellcheck
 mise run --tag lint --tag test     # every task tagged lint or test
-mise run --tag slow 'test:*'      # test:e2e, the only test:* task tagged slow
+mise run --tag slow 'test:*'       # test:e2e, the only test:* task tagged slow
 mise tasks ls --tag lint           # list them instead
 ```
 
@@ -154,7 +184,8 @@ forwards extra arguments according to the task's form:
 
 - If `run` is an array, the arguments go only to its last entry.
 - For an inline command, mise appends the arguments to the command, quoted for
-  the shell.
+  the shell. A `fish` shell gets fish's quoting; any other program on Unix gets
+  POSIX shell quoting.
 - A [shebang script](/tasks/toml-tasks.html#shell-shebang) or a file task
   receives them as script arguments, such as `$1` and `$@` in Bash.
 
@@ -184,6 +215,13 @@ These [`mise run`](/cli/run.html) flags change how a run proceeds:
 
 A task's own [`timeout`](/tasks/task-configuration.html#timeout) still limits
 its commands when you pass `--timeout`.
+
+The [`mise run` reference](/cli/run.html) lists the remaining flags. Among them
+are `--shell` for the shell that runs TOML tasks, `--no-deps` to skip
+[`[deps]` providers](/dev-tools/deps.html), `--lock-timeout` for tasks that
+wait on a [`lock`](/tasks/task-configuration.html#lock), and the flags for the
+[sandbox](/sandboxing.html), [secrets](/tasks/task-configuration.html#secrets),
+and the [artifact cache](/tasks/caching.html).
 
 ### When a task fails
 
@@ -420,24 +458,9 @@ mise run --affected --affected-explain --dry-run 'test:*'
 ```
 
 A task is also affected when a changed file is the config file that defines it
-or the script its `file` names. Symlinks in the task directory and in the
-leading directories of its `sources` are followed, as Git reports each file by
-its own path. A literal source that is a symlink matches its target too, but a
-glob that matches a link matches only the link's name; list the target, or the
-link literally, to catch edits to the target. A changed submodule counts as the
-files that changed in it, under its path, so `sources` match inside submodules
-like any other directory. mise can only look inside an initialized submodule:
-for one that is not checked out, Git reports just its path, so add that path
-itself (such as `sub`) to `sources` to catch the change. mise compares the
-commit the parent records for the submodule at the merge base with the one at
-the head, and adds the submodule's working tree only when it is checked out at
-that head; untracked files in such a submodule count even when its recorded
-commit did not change. Run from inside a submodule, `--affected` compares that
-submodule's own history. A separate checkout nested in the project, such as an
-ignored clone, counts its own changes.
-A task without `sources` might read any file, so mise runs it whenever anything
-changed. When nothing changed, `--affected` runs nothing. Dependencies of a
-selected task still run, and the usual
+or the script its `file` names. A task without `sources` might read any file,
+so mise runs it whenever anything changed. When nothing changed, `--affected`
+runs nothing. Dependencies of a selected task still run, and the usual
 [up-to-date check](#skip-tasks-that-are-up-to-date) still applies to every task;
 add `--force` to run them regardless.
 
@@ -447,13 +470,35 @@ plus uncommitted and untracked files when the head is checked out. The
 `--affected-committed`, `--affected-uncommitted`, and `--affected-untracked`
 flags narrow that, and `--affected-json` prints the selected tasks with their
 reasons (`changed-source`, `task-config`, `task-file`, `no-sources`, or `argument-sources`
-for sources that use <span v-pre>`{{ usage.* }}`</span>). See
+for sources that use <span v-pre>`{{ usage.* }}`</span>) and the `dependencies`
+each one also runs. See
 [Run affected tasks](/tasks/workspace-graph.html#affected-tasks) for how mise
 picks the revisions in CI.
 
 Under a monorepo root (`monorepo_root = true`), `--affected` selects
 [projects](/tasks/workspace-graph.html#affected-tasks) instead, and runs the
 matching tasks in every affected project.
+
+### Symlinks and submodules in `sources` {#affected-symlinks-and-submodules}
+
+Symlinks in the task directory and in the leading directories of a task's
+`sources` are followed, as Git reports each file by its own path. A literal
+source that is a symlink matches its target too, but a glob that matches a link
+matches only the link's name; list the target, or the link literally, to catch
+edits to the target.
+
+A changed submodule counts as the files that changed in it, under its path, so
+`sources` match inside submodules like any other directory. mise can only look
+inside an initialized submodule: for one that is not checked out, Git reports
+just its path, so add that path itself (such as `sub`) to `sources` to catch
+the change. mise compares the commit the parent records for the submodule at
+the merge base with the one at the head, and adds the submodule's working tree
+only when it is checked out at that head; untracked files in such a submodule
+count even when its recorded commit did not change.
+
+Run from inside a submodule, `--affected` compares that submodule's own
+history. A separate checkout nested in the project, such as an ignored clone,
+counts its own changes.
 
 ## See how long tasks take
 
@@ -471,13 +516,23 @@ lint   8     0       6.05s   5.87s   ok
 test   10    2       62.04s  58.30s  failed
 ```
 
-The median counts only the runs that executed and succeeded.
-The median is a task's typical cost, so a person or an agent can tell which
+The median counts only the runs that executed and succeeded. It is a task's
+typical cost, so a person or an agent can tell which
 checks are slow before choosing what to run. `--json` prints the same data for
 scripts:
 
 ```sh
 mise tasks history --summary --json | jq -r '.[] | "\(.task) \(.median_ms)"'
+```
+
+The same summary is in the `history` field of
+[`mise tasks info <task> --json`](/cli/tasks/info.html) and of each task in
+[`mise tasks ls --json`](/cli/tasks/ls.html), so a tool that already reads a
+task's definition learns how long it takes without a second command. It is
+`null` for a task that has not run:
+
+```sh
+mise tasks info test --json | jq '.history | {median_ms, last_status}'
 ```
 
 A duration is the wall time from when the task was ready to start until it
@@ -554,7 +609,7 @@ mise run --at HEAD~1 bench > before.txt
 ```
 
 mise checks REV out into a detached
-[`git worktree`](https://git-scm.com/docs/git-worktree) under its temporary
+[`git worktree`](https://git-scm.com/docs/git-worktree) under its state
 directory, runs the tasks there with that revision's own config, tasks and
 tools, and removes the worktree afterwards, also when a task fails, the tasks
 time out (`--timeout`) or you press Ctrl-C. The run exits with the tasks'
@@ -563,8 +618,12 @@ status. Uncommitted changes in your checkout play no part: REV is a commit.
 - The tasks run in the same directory, relative to the repository root, as
   the one you ran mise from. The worktree directory has your checkout's name.
 - Submodules are initialized at REV, using your clones of them as a reference,
-  so only objects they lack are fetched. Git hooks do not run, neither your
-  checkout's nor any that REV keeps in the repository.
+  so only objects they lack are fetched. They are initialized only when the
+  directory you run from, or one above it in the repository, is trusted in
+  your checkout, or a config REV has there is, such as a `conf.d` folder,
+  since their URLs are REV's to choose. In paranoid mode they are not
+  initialized, not even for config trusted by `trusted_config_paths`. Git hooks do not run, neither your checkout's nor any
+  that REV keeps in the repository.
 - Ignored files are not there: a fresh worktree has no `target/`,
   `node_modules/` or `.env`. Pass `--at-setup CMD` to prepare them. It runs in
   the worktree's copy of the directory you ran mise from (not a task's `dir`)
@@ -582,8 +641,9 @@ status. Uncommitted changes in your checkout play no part: REV is a commit.
 - A `mise run --at` inside a `--at` run (where `MISE_RUN_AT_REV` is set) is
   refused.
 
-- Config is looked up from the worktree, so a `mise.toml` in a directory above
-  your checkout (other than the global config) does not apply.
+- Config is looked up from the worktree and no further up, so a `mise.toml` in
+  a directory above your checkout or above the worktree (other than the global
+  config) does not apply. The worktree's directory can be read only by you.
 
 - [Daemons](/daemons.html) that the tasks require keep running after the run,
   as they do after any `mise run`, but their project is gone with the worktree.
@@ -612,6 +672,9 @@ plus these variables:
 | `MISE_TASK_NAME`            | The task's name as `mise tasks ls` shows it. A file task's name has no script extension unless another task already has the shorter name; see [file task names](/tasks/file-tasks.html#task-grouping). |
 | `MISE_TASK_FILE`            | The task's script: the file task itself, or the file named by a TOML task's `file`. For a TOML task with an inline `run`, the config file that defines it.                                             |
 | `MISE_TASK_DIR`             | The directory that contains `MISE_TASK_FILE`.                                                                                                                                                          |
+| `MISE_AFFECTED`             | `1` under [`mise run --affected`](/tasks/workspace-graph.html#affected-env).                                                                                                                           |
+| `MISE_AFFECTED_BASE`        | The base revision that `--affected` compares. Set under `--affected`.                                                                                                                                  |
+| `MISE_AFFECTED_HEAD`        | The head revision that `--affected` compares. Set under `--affected`.                                                                                                                                  |
 | `MISE_TASK_COLOR`           | The ANSI sequence for the task's label color. Empty when colors are off, the task is quiet, or the output style shows no label (`interleave`, `silent`).                                               |
 | `MISE_TASK_LOCKS`           | The [locks](/tasks/task-configuration.html#lock) the task holds, comma-separated, including those inherited from a parent task. Set only when the task holds or inherits a lock.                       |
 | `MISE_ENV`                  | The active [config environments](/configuration/environments.html), comma-separated, when any are set.                                                                                                 |

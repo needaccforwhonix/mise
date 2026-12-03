@@ -67,6 +67,47 @@ impl SettingsLoadPolicy {
     };
 }
 
+/// What loading env depends on the directory mise runs in: `cwd` in templates,
+/// the `no_env` setting and the dotenv files the `env_file` setting selects.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DirView {
+    pub(crate) cwd: Option<PathBuf>,
+    /// The `no_env` setting.
+    pub(crate) no_env: bool,
+    /// The `env_file` setting's entries, as configured.
+    pub(crate) names: Vec<PathBuf>,
+    /// The files found for them, in the order they load.
+    pub(crate) files: Vec<PathBuf>,
+}
+
+impl DirView {
+    fn from_settings(settings: &Settings, cwd: Option<PathBuf>, files: Vec<PathBuf>) -> Self {
+        Self {
+            cwd,
+            no_env: settings.no_env.unwrap_or(false),
+            names: settings.env_file.iter().flatten().cloned().collect(),
+            files,
+        }
+    }
+
+    /// The current directory's.
+    pub(crate) fn current() -> Self {
+        let settings = Settings::get();
+        Self::from_settings(&settings, dirs::CWD.clone(), settings.env_files())
+    }
+
+    /// What mise would use if it ran in `dir`.
+    pub(crate) fn resolve_from(dir: &Path) -> Result<Self> {
+        let settings =
+            Settings::load_sources_from(Some(dir), SettingsLoadPolicy::TRUSTED_HIERARCHY)?;
+        Ok(Self::from_settings(
+            &settings,
+            Some(dir.to_path_buf()),
+            settings.env_files_from(dir),
+        ))
+    }
+}
+
 /// Settings that control idiomatic version-file discovery for one config root.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IdiomaticVersionFileSettings {
@@ -94,6 +135,42 @@ impl IdiomaticVersionFileSettings {
         Settings::load_sources_from(Some(root), policy)
             .map(|settings| Self::from_settings(&settings))
     }
+
+    /// Like [`Self::resolve_from`] for the root of a tracked config, which belongs to another
+    /// folder. Its settings never apply to this run, so a setting mise drops from one of its
+    /// files (a global-only key in a project config) asks the user for nothing and stays silent.
+    pub(crate) fn resolve_from_foreign_root(
+        root: &Path,
+        policy: SettingsLoadPolicy,
+    ) -> Result<Self> {
+        let _quiet = QuietIgnoredSettings::new();
+        Self::resolve_from(root, policy)
+    }
+}
+
+thread_local! {
+    /// Depth of [`QuietIgnoredSettings`] guards on this thread.
+    static QUIET_IGNORED_SETTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// While alive, the warnings about settings mise ignores in a config file are not printed.
+struct QuietIgnoredSettings;
+
+impl QuietIgnoredSettings {
+    fn new() -> Self {
+        QUIET_IGNORED_SETTINGS.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+
+    fn active() -> bool {
+        QUIET_IGNORED_SETTINGS.with(|depth| depth.get() > 0)
+    }
+}
+
+impl Drop for QuietIgnoredSettings {
+    fn drop(&mut self) {
+        QUIET_IGNORED_SETTINGS.with(|depth| depth.set(depth.get() - 1));
+    }
 }
 
 static PACKAGE_QUERY_SETTINGS: AtomicBool = AtomicBool::new(false);
@@ -105,10 +182,51 @@ thread_local! {
     /// outside a load. `load` runs on one thread, so this never mixes concurrent loads.
     static LOAD_PARSE_CACHE: std::cell::RefCell<Option<ParseCache>> =
         const { std::cell::RefCell::new(None) };
+    /// The settings layer read from the environment during the current [`load`], which builds
+    /// settings three times. Reading it asks the environment for every setting's variable, so
+    /// the three passes share one read. `None` outside a load, where each read is fresh;
+    /// `Some(None)` until the load's first pass reads it.
+    static LOAD_ENV_LAYER: std::cell::RefCell<Option<Option<SettingsPartial>>> =
+        const { std::cell::RefCell::new(None) };
+    /// How many times the environment's settings layer was read on this thread.
+    #[cfg(test)]
+    static ENV_LAYER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many times each settings file was actually parsed on this thread.
     #[cfg(test)]
     static PARSE_COUNTS: std::cell::RefCell<std::collections::HashMap<PathBuf, usize>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Shares one read of the environment's settings layer for as long as it lives.
+struct SharedEnvLayer;
+
+impl SharedEnvLayer {
+    fn start() -> Self {
+        LOAD_ENV_LAYER.set(Some(None));
+        Self
+    }
+}
+
+impl Drop for SharedEnvLayer {
+    fn drop(&mut self) {
+        LOAD_ENV_LAYER.set(None);
+    }
+}
+
+/// The settings the environment sets, as the layer `builder().env()` would read.
+fn env_settings_layer() -> Result<SettingsPartial> {
+    if let Some(Some(shared)) = LOAD_ENV_LAYER.with_borrow(Clone::clone) {
+        return Ok(shared);
+    }
+    #[cfg(test)]
+    ENV_LAYER_READS.set(ENV_LAYER_READS.get() + 1);
+    let layer = SettingsPartial::from_env()?;
+    LOAD_ENV_LAYER.with_borrow_mut(|shared| {
+        if let Some(shared) = shared {
+            *shared = Some(layer.clone());
+        }
+    });
+    Ok(layer)
 }
 
 fn parse_settings_file_once(path: &Path) -> Result<SettingsPartial> {
@@ -164,12 +282,14 @@ static PENDING_DEPRECATED_SETTINGS: Lazy<Mutex<BTreeSet<&'static str>>> =
 /// whenever such a file loads, the write path asks [`ignored_write_target`] and warns there.
 static IGNORED_WRITE_TARGETS: Lazy<Mutex<BTreeMap<&'static str, PathBuf>>> =
     Lazy::new(Default::default);
-/// Settings files that failed to parse, held until warnings can be printed.
+/// Warnings found while building the settings, such as a file that failed to parse or a key it may
+/// not set, held until warnings can be printed.
 ///
-/// A set rather than a list because settings are built more than once per run — `add_cli_matches`
-/// resets them so CLI flags take effect — and each build re-reports the same file. The messages
-/// name their file, which is what keeps two files failing the same way from collapsing into one.
-static PENDING_SETTINGS_FILE_ERRORS: Lazy<Mutex<BTreeSet<String>>> = Lazy::new(Default::default);
+/// A set rather than a list because settings can be built more than once per run — `add_cli_matches`
+/// rebuilds them when CLI flags set something — and each build re-reports the same problem. The
+/// messages name their file, which is what keeps two files failing the same way from collapsing
+/// into one.
+static PENDING_SETTINGS_WARNINGS: Lazy<Mutex<BTreeSet<String>>> = Lazy::new(Default::default);
 /// Whether warnings found while loading settings can be printed yet.
 ///
 /// `logger::init()` calls `Settings::try_get()` before installing the logger, so the first build
@@ -322,17 +442,19 @@ fn warn_deprecated_env_settings() {
     }
 }
 
-/// Report a settings file that could not be parsed.
+/// Report a problem found while building the settings, such as a file that could not be parsed.
 ///
-/// Queued rather than printed when the logger is not up yet. `warn_once!` cannot stand in for the
+/// Queued rather than printed when the logger is not up yet. Every warning from the build goes
+/// through here: when the CLI flags set nothing, the pre-logger build is the only one, so a `warn!`
+/// there would never be seen. `warn_once!` cannot stand in for the
 /// queue: it records the message as seen even when nothing was printed, so the pre-logger build
 /// would silence the one that comes after it.
 ///
 /// Readiness is read while the queue is held, and the flush sets it while holding the same lock, so
 /// a warning cannot be queued into a set that has just been drained.
-pub(crate) fn warn_settings_file_error(msg: String) {
+pub(crate) fn warn_while_loading_settings(msg: String) {
     {
-        let mut pending = PENDING_SETTINGS_FILE_ERRORS.lock().unwrap();
+        let mut pending = PENDING_SETTINGS_WARNINGS.lock().unwrap();
         if !WARNINGS_READY.load(Ordering::SeqCst) {
             pending.insert(msg);
             return;
@@ -375,7 +497,7 @@ fn should_warn_deprecated_value(value: &toml::Value) -> bool {
 }
 
 fn warn_deprecated(key: &'static str) {
-    // Same lock discipline as `warn_settings_file_error`: the readiness read and the insert have to
+    // Same lock discipline as `warn_while_loading_settings`: the readiness read and the insert have to
     // be one step against the flush, or a key queued just after the drain is never printed.
     {
         let mut pending = PENDING_DEPRECATED_SETTINGS.lock().unwrap();
@@ -493,7 +615,7 @@ fn self_update_env_alias_layer() -> Result<Option<SettingsPartial>> {
     {
         return Ok(None);
     }
-    let mut env_layer = SettingsPartial::from_env()?;
+    let mut env_layer = env_settings_layer()?;
     normalize_self_update_aliases(&mut env_layer);
     let mut alias_layer = SettingsPartial::empty();
     alias_layer.self_update.auto = env_layer.self_update.auto;
@@ -507,7 +629,9 @@ fn validate_auto_update(key: &str, value: &mut AutoUpdate) {
     if let Some(interval) = value.interval()
         && let Err(err) = duration::parse_duration(interval)
     {
-        warn!("{key} must be true, false, or a duration such as \"6h\", got {interval:?}: {err}");
+        warn_while_loading_settings(format!(
+            "{key} must be true, false, or a duration such as \"6h\", got {interval:?}: {err}"
+        ));
         *value = AutoUpdate::Off;
     }
 }
@@ -595,11 +719,11 @@ fn strip_local_only_settings(settings: &mut toml::Table, path: &Path, is_global:
                     .unwrap()
                     .entry(key)
                     .or_insert_with(|| path.to_path_buf());
-            } else {
-                warn!(
+            } else if !QuietIgnoredSettings::active() {
+                warn_while_loading_settings(format!(
                     "{key} in non-global config {} is ignored for security reasons",
                     path.display()
-                );
+                ));
             }
         }
     }
@@ -618,12 +742,12 @@ pub(crate) fn ignored_write_target(key: &str) -> Option<PathBuf> {
 /// applies to every config, global included: the ordering problem is the same either way.
 fn strip_env_only_settings(settings: &mut toml::Table, path: &Path) {
     for (key, meta) in SETTINGS_META.iter().filter(|(_, meta)| meta.env_only) {
-        if remove_nested_toml_value(settings, key).is_some() {
-            warn!(
+        if remove_nested_toml_value(settings, key).is_some() && !QuietIgnoredSettings::active() {
+            warn_while_loading_settings(format!(
                 "{key} in {} is ignored: mise reads it before config files load. Set {} instead.",
                 file::display_path(path),
                 meta.env.unwrap_or("the matching MISE_* variable")
-            );
+            ));
         }
     }
 }
@@ -805,6 +929,17 @@ fn settings_path_resolver<'a>(
             return Ok(());
         };
         let rendered = if crate::tera::contains_template_syntax(value) {
+            // Safe mode never applies a project's [settings]; commands such as
+            // `mise settings` that parse every discovered file do not render
+            // its templates either. The template stays as written, so only
+            // this setting goes unresolved and the file's others still show.
+            if Settings::safe_mode() && !crate::config::is_global_config(path) {
+                warn_while_loading_settings(format!(
+                    "not rendering {label} in {}: safe mode does not render templates from project config; run without MISE_SAFE to show it",
+                    file::display_path(path)
+                ));
+                return Ok(());
+            }
             crate::tera::render_config_str(&mut tera, value, &context, path).map_err(|err| {
                 eyre!(
                     "failed to render {label} in {}: {err}",
@@ -875,7 +1010,7 @@ fn resolve_dotfiles_root_path(settings: &mut toml::Table, path: &Path) {
     // A render error must not drop the file's other settings. The unrendered template is left in
     // place, so the dotfiles sources fail to resolve and name it.
     if let Err(err) = settings_path_resolver(path, config_root)("settings.dotfiles.root", root) {
-        warn!("{err}");
+        warn_while_loading_settings(format!("{err}"));
     }
 }
 
@@ -898,7 +1033,7 @@ fn resolve_write_target_paths(settings: &mut toml::Table, path: &Path) {
             // Dropping the whole settings layer would silently send global writes to the
             // default file. The unrendered template is not an absolute path, so the write
             // fails in `configured_global_write_path` instead.
-            warn!("{err}");
+            warn_while_loading_settings(format!("{err}"));
         }
     }
 }
@@ -993,7 +1128,7 @@ pub trait SettingsExt: Sized {
     fn lockfile_platforms(&self) -> Result<Option<Vec<Platform>>>;
 
     /// The `trusted_config_paths` entries as written (with `~` expanded), without touching the
-    /// filesystem.
+    /// filesystem. Entries that are not absolute are left out with a warning: they trust nothing.
     fn trusted_config_paths_as_written(&self) -> impl Iterator<Item = PathBuf> + '_;
 
     /// The `trusted_config_paths` entries that exist, canonicalized.
@@ -1005,9 +1140,16 @@ pub trait SettingsExt: Sized {
 
     fn env_files(&self) -> Vec<PathBuf>;
 
+    /// [`Self::env_files`] as found from `dir`.
+    fn env_files_from(&self, dir: &Path) -> Vec<PathBuf>;
+
     fn as_dict(&self) -> eyre::Result<toml::Table>;
 
     fn cache_prune_age_duration(&self) -> Option<Duration>;
+
+    /// How long a tracked config or tool stub may go unused before mise
+    /// forgets it, or `None` to keep it until the file is deleted.
+    fn prune_forget_unused_after_duration(&self) -> eyre::Result<Option<Duration>>;
 
     fn upgrade_prune_after_duration(&self) -> eyre::Result<Duration>;
 
@@ -1170,7 +1312,7 @@ impl SettingsExt for Settings {
             if let Ok(settings) = Self::parse_settings_file(&path) {
                 let mut layer = SettingsPartial::empty();
                 layer.github = settings.github;
-                builder = builder.preloaded(layer);
+                builder = builder.layer(layer);
             }
         }
         let settings = builder.load()?;
@@ -1205,10 +1347,20 @@ impl SettingsExt for Settings {
 
     fn add_cli_matches(cli: SettingsPartial) {
         // Don't process mise-specific flags when running as a shim
-        if *crate::env::IS_RUNNING_AS_SHIM {
-            Self::reset(Some(SettingsPartial::empty()));
+        let cli = if *crate::env::IS_RUNNING_AS_SHIM {
+            SettingsPartial::empty()
+        } else {
+            cli
+        };
+        // Startup builds the settings once before it parses the flags, with no CLI layer. Flags
+        // that set nothing leave that build as it is: rebuilding would read the same files and
+        // environment for the same result, and drop the installed-tool state read since.
+        let mut current = CLI_SETTINGS.lock().unwrap();
+        if cli.is_empty() && current.is_none() && mise_settings::is_loaded() {
+            *current = Some(cli);
             return;
         }
+        drop(current);
         Self::reset(Some(cli));
     }
 
@@ -1310,14 +1462,21 @@ impl SettingsExt for Settings {
             .iter()
             .filter(|p| !p.to_string_lossy().is_empty())
             .map(file::replace_path)
+            // A relative entry would resolve against the current directory, which may be a
+            // repository that must not choose what mise trusts.
+            .filter(|p| {
+                if !p.is_absolute() {
+                    warn_while_loading_settings(format!(
+                        "ignoring trusted_config_paths entry {}: it must be an absolute path or start with ~/",
+                        crate::ui::style::display_path_escaped(p)
+                    ));
+                }
+                p.is_absolute()
+            })
     }
 
     fn trusted_config_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.trusted_config_paths_as_written().filter_map(|p| {
-            // A relative entry resolves against the current directory, which can change.
-            if !p.is_absolute() {
-                return file::canonicalize_cached(&p);
-            }
             if let Some(resolved) = TRUSTED_PATHS_RESOLVED.lock().unwrap().get(&p) {
                 return resolved.clone();
             }
@@ -1349,10 +1508,15 @@ impl SettingsExt for Settings {
     }
 
     fn env_files(&self) -> Vec<PathBuf> {
+        dirs::CWD
+            .as_ref()
+            .map(|cwd| self.env_files_from(cwd))
+            .unwrap_or_default()
+    }
+
+    fn env_files_from(&self, dir: &Path) -> Vec<PathBuf> {
         let mut files = vec![];
-        if let Some(cwd) = &*dirs::CWD
-            && let Some(env_file) = &self.env_file
-        {
+        if let Some(env_file) = &self.env_file {
             let names = env_file
                 .iter()
                 .map(|name| name.to_string_lossy().to_string())
@@ -1361,7 +1525,7 @@ impl SettingsExt for Settings {
             // occurrence. Reversed below, the loader would otherwise see it at the farthest
             // directory and let a nearer `.env` override a file the user listed after it.
             let mut seen = HashSet::new();
-            for p in FindUp::new(cwd, &names) {
+            for p in FindUp::new(dir, &names) {
                 if seen.insert(p.clone()) {
                     files.push(p);
                 }
@@ -1387,6 +1551,11 @@ impl SettingsExt for Settings {
         // Truncating to whole seconds would give a sub-second age that meaning
         // instead of the aggressive prune it asks for.
         if age.is_zero() { None } else { Some(age) }
+    }
+
+    fn prune_forget_unused_after_duration(&self) -> eyre::Result<Option<Duration>> {
+        let age = duration::parse_duration(&self.prune.forget_unused_after)?;
+        Ok((!age.is_zero()).then_some(age))
     }
 
     fn upgrade_prune_after_duration(&self) -> eyre::Result<Duration> {
@@ -1483,7 +1652,10 @@ impl SettingsExt for Settings {
             || Self::cli_settings_layer()
                 .unix_default_inline_shell_args
                 .is_some()
-            || Self::settings_layers_from(None, SettingsTrustPolicy::AsDiscovered)
+            // The setting is global-only, so no project file can hold it, and
+            // parsing a project file renders its templates: hooks and exec()
+            // run from the prompt hook in a project that is not trusted.
+            || Self::settings_layers_from(None, SettingsTrustPolicy::GlobalOnly)
                 .iter()
                 .any(|layer| layer.unix_default_inline_shell_args.is_some());
         *EXPLICIT_INLINE_SHELL.write().unwrap() = Some(explicit);
@@ -1621,7 +1793,7 @@ impl SettingsInternal for Settings {
         if policy.trust == SettingsTrustPolicy::TrustedOnly && !is_loaded() {
             bail!("trusted settings resolution requires the base settings to be loaded");
         }
-        let mut builder = Self::builder().preloaded(Self::cli_settings_layer());
+        let mut builder = Self::builder().layer(Self::cli_settings_layer());
         if [
             "MISE_PYPI_UVX",
             "MISE_PIPX_UVX",
@@ -1631,7 +1803,7 @@ impl SettingsInternal for Settings {
         .iter()
         .any(|name| std::env::var_os(name).is_some())
         {
-            let mut env_aliases = Self::builder().env().load()?;
+            let mut env_aliases = Self::builder().layer(env_settings_layer()?).load()?;
             env_aliases.normalize_pypi_aliases()?;
             let mut alias_layer = SettingsPartial::default();
             // Normalize the environment as its own source before layering it over files.
@@ -1647,12 +1819,12 @@ impl SettingsInternal for Settings {
                 alias_layer.pypi.registry_url = env_aliases.pypi.registry_url.clone();
                 alias_layer.pipx.registry_url = env_aliases.pypi.registry_url;
             }
-            builder = builder.preloaded(alias_layer);
+            builder = builder.layer(alias_layer);
         }
         if let Some(alias_layer) = self_update_env_alias_layer()? {
-            builder = builder.preloaded(alias_layer);
+            builder = builder.layer(alias_layer);
         }
-        builder = builder.env();
+        builder = builder.layer(env_settings_layer()?);
         if policy.source == SettingsSourcePolicy::Hierarchy {
             for layer in Self::settings_layers_from(root, policy.trust) {
                 if matches!((&layer.pypi.uvx, &layer.pipx.uvx), (Some(a), Some(b)) if a != b)
@@ -1660,13 +1832,18 @@ impl SettingsInternal for Settings {
                 {
                     bail!("conflicting pypi and pipx settings in the same file");
                 }
-                builder = builder.preloaded(layer);
+                builder = builder.layer(layer);
             }
-            builder = builder.preloaded(DEFAULT_SETTINGS.clone());
+            builder = builder.layer(DEFAULT_SETTINGS.clone());
         }
         let mut settings = builder.load()?;
         settings.normalize_pypi_aliases()?;
         normalize_storage_dirs(&mut settings)?;
+        if let Some((pattern, err)) =
+            mise_util::versions_host::invalid_exclude_pattern(&settings.versions_host_exclude)
+        {
+            bail!("settings.versions_host_exclude has an invalid pattern {pattern:?}: {err}");
+        }
         validate_settings_enum_values(&settings)?;
         settings.validate_string_choices()?;
         Ok(settings)
@@ -1700,13 +1877,21 @@ impl SettingsInternal for Settings {
                 }
                 SettingsTrustPolicy::GlobalOnly => crate::config::is_global_config(path),
             })
+            // A global config may be a `.tool-versions` file, which holds no settings
+            // and is not TOML.
+            .filter(|path| {
+                !matches!(
+                    super::config_file::detect_config_file_type_by_filename(path),
+                    Some(super::config_file::ConfigFileType::ToolVersions)
+                )
+            })
             .filter_map(|path| match parse_settings_file_once(&path) {
                 Ok(config) => Some(config),
                 Err(err) => {
                     // Name the file. mise reads several settings files and two of them can fail
                     // with byte-identical parser text, which leaves the reports
                     // indistinguishable -- to the reader, and to the queue that collapses repeats.
-                    warn_settings_file_error(format!(
+                    warn_while_loading_settings(format!(
                         "Error loading settings file {}: {err}",
                         file::display_path(&path)
                     ));
@@ -1722,7 +1907,7 @@ impl SettingsInternal for Settings {
         // Readiness is set under both queue locks so a producer cannot read "not ready" and then
         // insert into a set this call has already taken.
         let (pending_files, pending) = {
-            let mut files = PENDING_SETTINGS_FILE_ERRORS.lock().unwrap();
+            let mut files = PENDING_SETTINGS_WARNINGS.lock().unwrap();
             let mut deprecated = PENDING_DEPRECATED_SETTINGS.lock().unwrap();
             WARNINGS_READY.store(true, Ordering::SeqCst);
             (
@@ -1847,9 +2032,6 @@ impl SettingsInternal for Settings {
         if self.npm.bun {
             self.npm.package_manager = NpmPackageManager::Bun;
         }
-        if self.shorthands_file.is_some() {
-            warn_deprecated("shorthands_file");
-        }
         if let Some(registry_url) = self.aqua.registry_url.take() {
             warn_deprecated("aqua.registry_url");
             if self.aqua.registries.is_none() {
@@ -1880,6 +2062,7 @@ fn rebuild() -> Result<()> {
 fn load() -> Result<Arc<Settings>> {
     time!("try_get");
 
+    let _env_layer = SharedEnvLayer::start();
     // Initial pass to obtain cd option
     let mut settings = Settings::load_sources_from(None, SettingsLoadPolicy::ENVIRONMENT_ONLY)?;
     time!("try_get load1");
@@ -1968,7 +2151,7 @@ fn load() -> Result<Arc<Settings>> {
     } else if *env::CLICOLOR == Some(false) {
         console::set_colors_enabled(false);
         console::set_colors_enabled_stderr(false);
-    } else if ci_info::is_ci() && !mise_util::testing::in_tests() {
+    } else if *mise_util::env::IS_CI && !mise_util::testing::in_tests() {
         console::set_colors_enabled_stderr(true);
     }
     if settings.ci {
@@ -2557,6 +2740,55 @@ mod tests {
         );
     }
 
+    /// A relative entry must not be looked up in the current directory, where `.` always
+    /// exists and a repository can provide any other name.
+    #[test]
+    fn test_trusted_config_paths_ignores_relative_entries() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let dir = tempfile::tempdir().unwrap();
+        let absolute = dir.path().canonicalize().unwrap();
+        let mut partial = SettingsPartial::empty();
+        partial.trusted_config_paths = Some([PathBuf::from("."), absolute.clone()].into());
+        Settings::reset(Some(partial));
+        let settings = Settings::get();
+
+        assert_eq!(
+            settings.trusted_config_paths_as_written().collect_vec(),
+            vec![absolute.clone()]
+        );
+        assert_eq!(
+            settings.trusted_config_paths().collect_vec(),
+            vec![absolute]
+        );
+    }
+
+    /// One load reads the environment's settings once for its three passes, and a load after
+    /// it reads the environment again, so a variable changed in between takes effect.
+    #[test]
+    fn test_load_reads_the_environment_once() {
+        let _settings = crate::test::SettingsGuard::lock();
+        let reads = || ENV_LAYER_READS.get();
+
+        let before = reads();
+        let settings = load();
+        assert!(settings.is_ok(), "{:?}", settings.err());
+        assert_eq!(reads() - before, 1);
+
+        let before = reads();
+        let settings = load();
+        assert!(settings.is_ok(), "{:?}", settings.err());
+        assert_eq!(
+            reads() - before,
+            1,
+            "a later load reused the first one's read"
+        );
+
+        let before = reads();
+        assert!(env_settings_layer().is_ok());
+        assert!(env_settings_layer().is_ok());
+        assert_eq!(reads() - before, 2, "a read outside a load was shared");
+    }
+
     /// `load` must open the cache for its two passes and close it afterwards, or the first
     /// settings reload after an edit would keep serving the old values.
     #[test]
@@ -2567,6 +2799,7 @@ mod tests {
         let settings = load();
         assert!(settings.is_ok(), "{:?}", settings.err());
         assert!(LOAD_PARSE_CACHE.with_borrow(Option::is_none));
+        assert!(LOAD_ENV_LAYER.with_borrow(Option::is_none));
         // Every file the real load touched was parsed exactly once.
         PARSE_COUNTS.with_borrow(|counts| {
             assert!(counts.values().all(|n| *n == 1), "{counts:?}");
@@ -2721,6 +2954,20 @@ mod tests {
 
         assert_eq!(partial.self_update.api_url, None);
         assert_eq!(partial.self_update.repository, None);
+    }
+
+    #[test]
+    fn test_quiet_ignored_settings_guard_nests() {
+        assert!(!QuietIgnoredSettings::active());
+        {
+            let _outer = QuietIgnoredSettings::new();
+            {
+                let _inner = QuietIgnoredSettings::new();
+                assert!(QuietIgnoredSettings::active());
+            }
+            assert!(QuietIgnoredSettings::active());
+        }
+        assert!(!QuietIgnoredSettings::active());
     }
 
     #[test]
@@ -3262,7 +3509,7 @@ mod tests {
         let raw = toml::from_str::<toml::Value>(
             r#"
             [env]
-            MISE_SHORTHANDS_FILE = "~/.mise-shorthands"
+            MISE_ALWAYS_KEEP_DOWNLOAD = "1"
             "#,
         )
         .unwrap();
@@ -3381,6 +3628,25 @@ mod tests {
         Settings::reset(Some(partial));
         let settings = Settings::get();
         assert!(settings.offline());
+    }
+
+    /// Startup builds the settings before it parses the flags. Flags that set nothing keep that
+    /// build; flags that set something, or replace flags that did, rebuild it.
+    #[test]
+    fn test_add_cli_matches_rebuilds_only_for_flags_that_set_something() {
+        let _settings = crate::test::SettingsGuard::lock();
+        Settings::reset(None);
+        let before = Settings::get();
+        Settings::add_cli_matches(SettingsPartial::empty());
+        assert!(std::sync::Arc::ptr_eq(&before, &Settings::get()));
+
+        let mut partial = SettingsPartial::empty();
+        partial.offline = Some(true);
+        Settings::add_cli_matches(partial);
+        assert!(Settings::get().offline());
+
+        Settings::add_cli_matches(SettingsPartial::empty());
+        assert!(!Settings::get().offline());
     }
 
     #[test]

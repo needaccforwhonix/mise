@@ -6,18 +6,20 @@ use eyre::Result;
 
 pub(super) fn paths(value: &DefaultsValue) -> Result<Vec<PathBuf>> {
     let DefaultsValue::Array(values) = value else {
-        eyre::bail!("[bootstrap.macos.dock].apps: expected an array of application paths");
+        eyre::bail!("[bootstrap.settings.macos.dock].apps: expected an array of application paths");
     };
     let mut paths = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for value in values {
         let DefaultsValue::Str(value) = value else {
-            eyre::bail!("[bootstrap.macos.dock].apps: expected an array of application paths");
+            eyre::bail!(
+                "[bootstrap.settings.macos.dock].apps: expected an array of application paths"
+            );
         };
         let path = if let Some(rest) = value.strip_prefix("~/") {
             eyre::ensure!(
                 !Path::new(rest).has_root(),
-                "[bootstrap.macos.dock].apps: expected a path relative to home: {value}"
+                "[bootstrap.settings.macos.dock].apps: expected a path relative to home: {value}"
             );
             mise_util::env::HOME.join(rest)
         } else {
@@ -30,7 +32,7 @@ pub(super) fn paths(value: &DefaultsValue) -> Result<Vec<PathBuf>> {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
                 && !path.components().any(|c| matches!(c, Component::ParentDir))
                 && !value.contains('\0'),
-            "[bootstrap.macos.dock].apps: expected an absolute or ~/ application path: {value}"
+            "[bootstrap.settings.macos.dock].apps: expected an absolute or ~/ application path: {value}"
         );
         let path: PathBuf = path.components().collect();
         eyre::ensure!(
@@ -84,7 +86,6 @@ pub(super) fn matches(value: &DefaultsValue, current: &plist::Value) -> Result<b
             .map(|path| mise_util::file::canonicalize_or_self(&path))))
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(super) fn reconcile(
     value: &DefaultsValue,
     current: Option<&plist::Value>,
@@ -100,7 +101,6 @@ pub(super) fn reconcile(
     arrange(&desired, tiles(current)?)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn new_tile(path: &Path, guid: u64) -> Result<plist::Value> {
     let url = url::Url::from_directory_path(path)
         .map_err(|_| eyre::eyre!("invalid Dock application path: {}", path.display()))?;
@@ -125,7 +125,6 @@ fn new_tile(path: &Path, guid: u64) -> Result<plist::Value> {
     Ok(tile.into())
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn arrange(desired: &[PathBuf], original: &[plist::Value]) -> Result<plist::Value> {
     let mut used: std::collections::HashSet<u64> = original
         .iter()

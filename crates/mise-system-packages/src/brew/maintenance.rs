@@ -10,6 +10,7 @@ use walkdir::WalkDir;
 use super::{api, pour, prefix, resolve};
 use crate::PackageRequest;
 use eyre::Result;
+use mise_ui::progress_report::SingleReport;
 use mise_util::file;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,9 +72,19 @@ impl PrunePlan {
 #[derive(Debug, Default, Deserialize)]
 struct InstallReceipt {
     #[serde(default)]
+    homebrew_version: Option<String>,
+    #[serde(default)]
     installed_on_request: Option<bool>,
     #[serde(default)]
     source: Option<ReceiptSource>,
+    #[serde(default)]
+    runtime_dependencies: Option<Vec<ReceiptDependency>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ReceiptDependency {
+    #[serde(default)]
+    full_name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -142,8 +153,11 @@ pub fn linked_formulae(include_all: bool) -> Result<Vec<InstalledFormula>> {
     Ok(formulae.into_values().collect())
 }
 
-pub async fn prune_plan(configured: &[PackageRequest]) -> Result<PrunePlan> {
-    let keep = configured_package_closure(configured).await?;
+pub async fn prune_plan(
+    configured: &[PackageRequest],
+    tap_urls: &BTreeMap<String, String>,
+) -> Result<PrunePlan> {
+    let keep = configured_package_closure(configured, tap_urls).await?;
     prune_plan_from_linked_formulae(&keep)
 }
 
@@ -154,6 +168,7 @@ pub fn apply_prune_plan(plan: &PrunePlan, dry_run: bool) -> Result<()> {
         }
         return Ok(());
     }
+    prefix::refuse_foreign_as_root()?;
     for candidate in &plan.remove {
         unlink_and_remove_keg(candidate)?;
     }
@@ -161,20 +176,291 @@ pub fn apply_prune_plan(plan: &PrunePlan, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
-async fn configured_package_closure(configured: &[PackageRequest]) -> Result<HashSet<String>> {
+/// Marks a keg a pour replaced, so that a later pour can still remove it if
+/// this run does not. Without it, only the receipt of a keg mise poured would
+/// tell it apart from one that is left to Homebrew.
+const SUPERSEDED_MARKER: &str = ".mise-superseded";
+
+pub(super) fn mark_replaced_keg(name: &str, previous: &str) {
+    if env_is_set("HOMEBREW_NO_INSTALL_CLEANUP")
+        || pour::linked_version(name).as_deref() == Some(previous)
+    {
+        return;
+    }
+    let keg = pour::keg_path(name, previous);
+    if keg.is_dir()
+        && let Err(err) = file::write(keg.join(SUPERSEDED_MARKER), "")
+    {
+        debug!(
+            "brew: failed to mark {} as superseded: {err:#}",
+            keg.display()
+        );
+    }
+}
+
+/// After a run's pours, remove the kegs they superseded, as the cleanup in
+/// `brew upgrade` does. `poured` pairs each formula just installed with the
+/// version its `opt` link pointed to before. A failure here is only a warning:
+/// the new kegs are already installed and linked.
+pub(super) fn remove_superseded_kegs(poured: &[(String, Option<String>)], pr: &dyn SingleReport) {
+    if poured.is_empty() || env_is_set("HOMEBREW_NO_INSTALL_CLEANUP") {
+        return;
+    }
+    let running = std::env::current_exe()
+        .ok()
+        .map(|exe| file::desymlink_path(&exe));
+    let removed = pour::commit_lock(pr).and_then(|_lock| {
+        let kegs = superseded_kegs(poured, running.as_deref())?;
+        remove_unlinked_kegs(&kegs)
+    });
+    if let Err(err) = removed {
+        warn!("brew: failed to remove superseded kegs: {err:#}");
+    }
+}
+
+/// Does `HOMEBREW_NO_CLEANUP_FORMULAE` list this formula? It may be named
+/// as Homebrew names it, by its full `owner/tap/name`, or by an alias.
+pub(super) fn cleanup_excluded(formula: &api::Formula) -> bool {
+    let list = mise_util::env::var("HOMEBREW_NO_CLEANUP_FORMULAE").unwrap_or_default();
+    let tap = formula.tap.as_deref().unwrap_or("homebrew/core");
+    list.split(',').map(str::trim).any(|entry| {
+        let entry = entry
+            .strip_prefix(tap)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or(entry);
+        formula.names().any(|name| name == entry)
+    })
+}
+
+fn env_is_set(key: &str) -> bool {
+    mise_util::env::var(key).is_ok_and(|value| !value.is_empty())
+}
+
+/// The kegs in each poured formula's rack that nothing uses any more: the one
+/// the pour replaced, ones an earlier pour replaced but did not remove, and
+/// older ones mise installed. Any other keg is left to Homebrew. Versions
+/// are never ordered; `opt` says which keg is current.
+fn superseded_kegs(
+    poured: &[(String, Option<String>)],
+    running: Option<&Path>,
+) -> Result<Vec<PruneCandidate>> {
+    let mut superseded = vec![];
+    for (name, previous) in poured {
+        let opt = prefix::prefix().join("opt").join(name);
+        // without a working `opt` link there is no telling which keg is current
+        let Some((_, current)) = linked_keg(&opt) else {
+            continue;
+        };
+        // a keg stays while it is linked (`brew link --force` of a keg-only
+        // formula) or pinned
+        let in_use: Vec<PathBuf> = [
+            prefix::linked_keg_record(name),
+            prefix::prefix().join("var/homebrew/pinned").join(name),
+        ]
+        .iter()
+        .filter_map(|record| linked_keg(record))
+        .map(|(_, keg)| keg)
+        .chain([current])
+        .collect();
+        for path in file::ls(&prefix::cellar().join(name))? {
+            if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Some(version) = path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            // dot entries are staging directories
+            if version.starts_with('.') || version.starts_with("HEAD") {
+                continue;
+            }
+            let keg = file::desymlink_path(&path);
+            if in_use.contains(&keg)
+                // mise upgrading itself still needs its own files
+                || running.is_some_and(|exe| exe.starts_with(&keg))
+                // Homebrew's marker for a keg something still refers to
+                || keg.join(".keepme").metadata().is_ok_and(|m| m.len() > 0)
+            {
+                continue;
+            }
+            let replaced = previous.as_deref() == Some(version);
+            if replaced || keg.join(SUPERSEDED_MARKER).exists() || poured_by_mise(&keg) {
+                superseded.push(PruneCandidate {
+                    name: name.clone(),
+                    version: version.to_string(),
+                    keg,
+                });
+            }
+        }
+    }
+    Ok(superseded)
+}
+
+fn poured_by_mise(keg: &Path) -> bool {
+    read_receipt(keg)
+        .ok()
+        .flatten()
+        .and_then(|receipt| receipt.homebrew_version)
+        .is_some_and(|version| version.ends_with("(mise)"))
+}
+
+/// Remove superseded kegs along with the prefix links that still lead into
+/// them, such as a command the new version no longer ships.
+fn remove_unlinked_kegs(candidates: &[PruneCandidate]) -> Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let prefix_path = prefix::prefix();
+    repoint_opt_aliases(candidates)?;
+    let kegs: Vec<PathBuf> = candidates
+        .iter()
+        .map(|c| c.keg.canonicalize())
+        .collect::<std::io::Result<_>>()?;
+    // walk the prefix once, however many kegs there are
+    let mut stale = vec![];
+    for dir in pour::LINK_DIRS {
+        let root = prefix_path.join(dir);
+        if !root.exists() {
+            continue;
+        }
+        for entry in WalkDir::new(&root).follow_links(false) {
+            let entry = entry?;
+            if !entry.file_type().is_symlink() {
+                continue;
+            }
+            // either the link itself leads into a keg, or it gets there
+            // through other links
+            let end = entry.path().canonicalize().ok();
+            if candidates
+                .iter()
+                .any(|c| symlink_points_into(entry.path(), &c.keg))
+                || end.is_some_and(|end| kegs.iter().any(|keg| end.starts_with(keg)))
+            {
+                stale.push(entry.into_path());
+            }
+        }
+    }
+    // only once every chain has been followed to its end
+    for link in stale {
+        file::remove_file(&link)?;
+        remove_empty_parents(&link, &prefix_path)?;
+    }
+    for candidate in candidates {
+        file::remove_all(&candidate.keg)?;
+        info!(
+            "brew: removed superseded {} {}",
+            candidate.name, candidate.version
+        );
+    }
+    Ok(())
+}
+
+/// Homebrew also gives a keg `opt` links under its aliases and old names.
+/// Move those that lead to a superseded keg on to the current one.
+fn repoint_opt_aliases(candidates: &[PruneCandidate]) -> Result<()> {
+    let opt = prefix::prefix().join("opt");
+    for link in file::ls(&opt)? {
+        let Some((_, target)) = linked_keg(&link) else {
+            continue;
+        };
+        let Some(candidate) = candidates.iter().find(|c| c.keg == target) else {
+            continue;
+        };
+        let Some((current, _)) = linked_keg(&opt.join(&candidate.name)) else {
+            continue;
+        };
+        // replaces the link atomically, so a failure leaves the old one
+        file::make_symlink(
+            &Path::new("../Cellar").join(&candidate.name).join(current),
+            &link,
+        )?;
+    }
+    Ok(())
+}
+
+async fn configured_package_closure(
+    configured: &[PackageRequest],
+    tap_urls: &BTreeMap<String, String>,
+) -> Result<HashSet<String>> {
     if configured.is_empty() {
         return Ok(HashSet::new());
     }
-    Ok(resolve::resolve_closure_with_taps(configured, false)
-        .await?
-        .into_iter()
-        .map(|rf| formula_package_name(&rf.formula))
-        .collect())
+    let mut keep = HashSet::new();
+    for rf in resolve::resolve_closure_with_taps(
+        configured,
+        tap_urls,
+        false,
+        resolve::ClosurePurpose::Keep,
+    )
+    .await?
+    {
+        // Older mise wrote a core receipt when tap metadata omitted the tap.
+        // Keep that short identity as well as the new qualified identity.
+        if rf.tap_inferred {
+            keep.insert(rf.formula.name.clone());
+        }
+        keep.insert(formula_package_name(&rf.formula));
+    }
+    Ok(keep)
+}
+
+/// The formulae a kept, installed formula still links against. An installed
+/// keg keeps the dependencies it was built with, and those can lag the
+/// formula's current dependency list, so the receipt is the source of truth,
+/// as it is for `brew autoremove`.
+fn keep_receipt_dependencies(
+    formulae: &[InstalledFormula],
+    keep: &HashSet<String>,
+) -> Result<HashSet<String>> {
+    let mut kept = keep.clone();
+    let mut queue: Vec<&InstalledFormula> = formulae
+        .iter()
+        .filter(|f| kept.contains(&f.package_name()))
+        .collect();
+    while let Some(formula) = queue.pop() {
+        let keg = file::desymlink_path(&pour::keg_path(&formula.name, &formula.version));
+        let Some(receipt) = read_receipt(&keg)? else {
+            continue;
+        };
+        for full_name in receipt
+            .runtime_dependencies
+            .iter()
+            .flatten()
+            .filter_map(|dep| dep.full_name.as_deref())
+        {
+            // A receipt names a tap formula by its full name and a core one by
+            // its short name, which is also how `package_name` spells them.
+            let identity = full_name
+                .strip_prefix("homebrew/core/")
+                .unwrap_or(full_name);
+            // Temporary: guarded by `remove_by!` id `legacy-brew-receipt-tap-names`
+            // in src/migrate.rs.
+            // Receipts written by older mise name a tap formula by its short
+            // name, so a bare name matches by name; a qualified one, including an
+            // explicit `homebrew/core/` one, must match the installed identity
+            // exactly (a core formula's identity is its bare name).
+            let qualified = identity.contains('/') || identity.len() != full_name.len();
+            let matches = |f: &InstalledFormula| {
+                if qualified {
+                    f.package_name() == identity
+                } else {
+                    f.name == identity
+                }
+            };
+            for dep in formulae.iter().filter(|f| matches(f)) {
+                if kept.insert(dep.package_name()) {
+                    queue.push(dep);
+                }
+            }
+        }
+    }
+    Ok(kept)
 }
 
 fn prune_plan_from_linked_formulae(keep: &HashSet<String>) -> Result<PrunePlan> {
     let mut plan = PrunePlan::default();
-    for formula in linked_formulae(true)? {
+    let formulae = linked_formulae(true)?;
+    let keep = keep_receipt_dependencies(&formulae, keep)?;
+    for formula in formulae {
         if keep.contains(&formula.package_name()) {
             continue;
         }
@@ -338,6 +624,33 @@ mod tests {
             match &self.previous {
                 Some(previous) => mise_util::env::set_var("MISE_SYSTEM_BREW_PREFIX", previous),
                 None => mise_util::env::remove_var("MISE_SYSTEM_BREW_PREFIX"),
+            }
+        }
+    }
+
+    /// Sets or clears a variable for one test, restoring it afterwards. Hold
+    /// `ENV_LOCK` while one is alive.
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = mise_util::env::var(key).ok();
+            match value {
+                Some(value) => mise_util::env::set_var(key, value),
+                None => mise_util::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(previous) => mise_util::env::set_var(self.key, previous),
+                None => mise_util::env::remove_var(self.key),
             }
         }
     }
@@ -567,6 +880,114 @@ mod tests {
     }
 
     #[test]
+    fn prune_plan_keeps_receipt_dependencies_of_kept_formulae() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        write_keg(
+            tmp.path(),
+            "wp-cli",
+            "2.0.0",
+            r#"{"installed_on_request":true,"source":{"tap":"homebrew/core"},"runtime_dependencies":[{"full_name":"icu4c@77"}]}"#,
+        )?;
+        write_keg(
+            tmp.path(),
+            "icu4c@77",
+            "77.1",
+            r#"{"installed_on_request":false,"source":{"tap":"homebrew/core"},"runtime_dependencies":[{"full_name":"zlib"}]}"#,
+        )?;
+        write_keg(
+            tmp.path(),
+            "zlib",
+            "1.3",
+            r#"{"installed_on_request":false,"source":{"tap":"homebrew/core"}}"#,
+        )?;
+        let unused = write_keg(
+            tmp.path(),
+            "unused",
+            "1.0.0",
+            r#"{"installed_on_request":false,"source":{"tap":"homebrew/core"}}"#,
+        )?;
+        let keep = HashSet::from(["wp-cli".to_string()]);
+
+        assert_eq!(
+            prune_plan_from_linked_formulae(&keep)?,
+            PrunePlan {
+                remove: vec![PruneCandidate {
+                    name: "unused".to_string(),
+                    version: "1.0.0".to_string(),
+                    keg: unused,
+                }],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prune_plan_does_not_keep_a_core_formula_for_a_tap_receipt_dependency() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        write_keg(
+            tmp.path(),
+            "app",
+            "1.0.0",
+            r#"{"installed_on_request":true,"source":{"tap":"homebrew/core"},"runtime_dependencies":[{"full_name":"acme/tools/widget"}]}"#,
+        )?;
+        let widget = write_keg(
+            tmp.path(),
+            "widget",
+            "2.0.0",
+            r#"{"installed_on_request":false,"source":{"tap":"homebrew/core"}}"#,
+        )?;
+        let keep = HashSet::from(["app".to_string()]);
+
+        assert_eq!(
+            prune_plan_from_linked_formulae(&keep)?,
+            PrunePlan {
+                remove: vec![PruneCandidate {
+                    name: "widget".to_string(),
+                    version: "2.0.0".to_string(),
+                    keg: widget,
+                }],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prune_plan_does_not_keep_a_tap_formula_for_a_core_receipt_dependency() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        write_keg(
+            tmp.path(),
+            "app",
+            "1.0.0",
+            r#"{"installed_on_request":true,"source":{"tap":"homebrew/core"},"runtime_dependencies":[{"full_name":"homebrew/core/widget"}]}"#,
+        )?;
+        let widget = write_keg(
+            tmp.path(),
+            "widget",
+            "2.0.0",
+            r#"{"installed_on_request":false,"source":{"tap":"acme/tools"}}"#,
+        )?;
+        let keep = HashSet::from(["app".to_string()]);
+
+        assert_eq!(
+            prune_plan_from_linked_formulae(&keep)?,
+            PrunePlan {
+                remove: vec![PruneCandidate {
+                    name: "widget".to_string(),
+                    version: "2.0.0".to_string(),
+                    keg: widget,
+                }],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn unlink_and_remove_keg_removes_links_and_keg() -> Result<()> {
         let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
         let tmp = tempfile::tempdir()?;
@@ -639,6 +1060,197 @@ mod tests {
         assert!(lib.join("libfoo.1.dylib").symlink_metadata().is_err());
         assert!(lib.join("libfoo.dylib").symlink_metadata().is_err());
         assert!(!keg.exists());
+        Ok(())
+    }
+
+    const MISE_RECEIPT: &str = r#"{"homebrew_version":"5.1.15 (mise)"}"#;
+    const BREW_RECEIPT: &str = r#"{"homebrew_version":"6.0.20"}"#;
+
+    /// Kegs of one formula, the last of them current.
+    fn write_rack(prefix: &Path, name: &str, kegs: &[(&str, &str)]) -> Result<()> {
+        for (version, receipt) in kegs {
+            for link in [prefix.join("opt").join(name), prefix.join("bin").join(name)] {
+                if link.symlink_metadata().is_ok() {
+                    file::remove_file(&link)?;
+                }
+            }
+            write_keg(prefix, name, version, receipt)?;
+        }
+        Ok(())
+    }
+
+    fn versions(kegs: &[PruneCandidate]) -> BTreeSet<&str> {
+        kegs.iter().map(|k| k.version.as_str()).collect()
+    }
+
+    #[test]
+    fn superseded_kegs_are_the_replaced_one_and_mise_leftovers() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[
+                ("brew-old", BREW_RECEIPT),
+                ("mise-old", MISE_RECEIPT),
+                ("previous", BREW_RECEIPT),
+                ("HEAD-abc", MISE_RECEIPT),
+                (".mise-extract-1", MISE_RECEIPT),
+                ("current", MISE_RECEIPT),
+            ],
+        )?;
+
+        let poured = [("jq".to_string(), Some("previous".to_string()))];
+        assert_eq!(
+            versions(&superseded_kegs(&poured, None)?),
+            BTreeSet::from(["mise-old", "previous"])
+        );
+
+        // without `opt` nothing says which keg is current
+        file::remove_file(&tmp.path().join("opt/jq"))?;
+        assert!(superseded_kegs(&poured, None)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn superseded_kegs_keeps_kegs_in_use() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[
+                ("linked", MISE_RECEIPT),
+                ("pinned", MISE_RECEIPT),
+                ("running", MISE_RECEIPT),
+                ("keepme", MISE_RECEIPT),
+                ("current", MISE_RECEIPT),
+            ],
+        )?;
+        write_linked_record(tmp.path(), "jq", "linked")?;
+        let pinned = tmp.path().join("var/homebrew/pinned");
+        file::create_dir_all(&pinned)?;
+        file::make_symlink(Path::new("../../../Cellar/jq/pinned"), &pinned.join("jq"))?;
+        let rack = tmp.path().join("Cellar/jq");
+        file::write(rack.join("keepme/.keepme"), "/some/ref\n")?;
+        let running = file::desymlink_path(&rack.join("running/bin/jq"));
+
+        let poured = [("jq".to_string(), None)];
+        assert!(superseded_kegs(&poured, Some(&running))?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_homebrew_keg_stays_eligible_for_a_later_pour() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let _cleanup = EnvGuard::set("HOMEBREW_NO_INSTALL_CLEANUP", None);
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[("1.0", BREW_RECEIPT), ("2.0", MISE_RECEIPT)],
+        )?;
+
+        // a run that replaced 1.0 but removed nothing
+        mark_replaced_keg("jq", "1.0");
+
+        let later = [("jq".to_string(), Some("2.0".to_string()))];
+        assert_eq!(
+            versions(&superseded_kegs(&later, None)?),
+            BTreeSet::from(["1.0"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_keg_survives_a_commit_lock_failure_and_goes_later() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        let _cleanup = EnvGuard::set("HOMEBREW_NO_INSTALL_CLEANUP", None);
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[("1.0", BREW_RECEIPT), ("2.0", MISE_RECEIPT)],
+        )?;
+        mark_replaced_keg("jq", "1.0");
+        // a file where the lock directory belongs makes taking the lock fail
+        let locks = tmp.path().join("var/homebrew/locks");
+        file::create_dir_all(locks.parent().unwrap())?;
+        file::write(&locks, "")?;
+        let report = mise_ui::progress_report::QuietReport::new();
+        let old = tmp.path().join("Cellar/jq/1.0");
+
+        remove_superseded_kegs(&[("jq".to_string(), Some("1.0".to_string()))], &report);
+        assert!(old.exists());
+
+        file::remove_file(&locks)?;
+        remove_superseded_kegs(&[("jq".to_string(), Some("2.0".to_string()))], &report);
+        assert!(!old.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn remove_superseded_kegs_removes_the_old_keg_and_its_leftover_links() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let tmp = tempfile::tempdir()?;
+        let _guard = BrewPrefixGuard::set(tmp.path());
+        // the user's own opt-outs must not reach the test
+        let _cleanup = EnvGuard::set("HOMEBREW_NO_INSTALL_CLEANUP", None);
+        write_rack(
+            tmp.path(),
+            "jq",
+            &[("1.0", MISE_RECEIPT), ("2.0", MISE_RECEIPT)],
+        )?;
+        // a command only the old version shipped
+        let rack = tmp.path().join("Cellar/jq");
+        file::write(rack.join("1.0/bin/gone"), "")?;
+        let gone = tmp.path().join("bin/gone");
+        file::make_symlink(Path::new("../Cellar/jq/1.0/bin/gone"), &gone)?;
+        // and a link that reaches it through that one
+        let chained = tmp.path().join("bin/chained");
+        file::make_symlink(Path::new("gone"), &chained)?;
+        // an `opt` link Homebrew made for an alias of the formula
+        let alias = tmp.path().join("opt/jq-alias");
+        file::make_symlink(Path::new("../Cellar/jq/1.0"), &alias)?;
+
+        remove_superseded_kegs(
+            &[("jq".to_string(), Some("1.0".to_string()))],
+            &mise_ui::progress_report::QuietReport::new(),
+        );
+
+        assert!(!rack.join("1.0").exists());
+        assert!(rack.join("2.0").exists());
+        assert!(gone.symlink_metadata().is_err());
+        assert!(chained.symlink_metadata().is_err());
+        assert!(tmp.path().join("bin/jq").exists());
+        assert!(tmp.path().join("opt/jq").exists());
+        assert_eq!(std::fs::read_link(&alias)?, Path::new("../Cellar/jq/2.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_exclusions_match_short_full_and_alias_names() -> Result<()> {
+        let _lock = mise_util::testing::lock_ignoring_poison(&ENV_LOCK);
+        let formula: api::Formula = serde_json::from_value(serde_json::json!({
+            "name": "widget",
+            "tap": "acme/tools",
+            "aliases": ["gadget"],
+            "versions": {"stable": "1.0"},
+        }))?;
+        for (list, excluded) in [
+            ("widget", true),
+            ("jq, acme/tools/widget", true),
+            ("gadget", true),
+            ("other/tools/widget", false),
+            ("", false),
+        ] {
+            let _env = EnvGuard::set("HOMEBREW_NO_CLEANUP_FORMULAE", Some(list));
+            assert_eq!(cleanup_excluded(&formula), excluded, "{list}");
+        }
         Ok(())
     }
 

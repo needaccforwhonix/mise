@@ -36,6 +36,9 @@ pub(super) fn installed_versions(manager: CaskManager, token: &str) -> Vec<Strin
         .collect()
 }
 
+/// Versions Homebrew recorded under `.metadata/<version>`. A Caskroom directory
+/// without a record is part of the cask's own layout (miniconda's installer
+/// writes `base/` there), not an installed version.
 pub(super) fn homebrew_installed_versions(token: &str) -> Result<Vec<String>> {
     let dir = caskroom_token_dir(CaskManager::BrewCask, token);
     let entries = std::fs::read_dir(&dir).wrap_err_with(|| {
@@ -65,7 +68,11 @@ pub(super) fn homebrew_installed_versions(token: &str) -> Result<Vec<String>> {
                 path.display()
             )
         })?;
-        if file_type.is_dir() && name != ".metadata" && !name.starts_with(".mise-") {
+        if file_type.is_dir()
+            && name != ".metadata"
+            && !name.starts_with(".mise-")
+            && dir.join(".metadata").join(&name).is_dir()
+        {
             versions.push(name);
         }
     }
@@ -625,11 +632,27 @@ pub(super) fn package_state(req: &PackageRequest, cask: &Cask) -> Result<Package
     {
         return Ok(state_for_version(req, cask, version));
     }
-    let artifacts = cask_artifacts(cask)?;
+    let artifacts = match cask_artifacts(cask) {
+        Ok(artifacts) => artifacts,
+        // Linux installs only font casks, so a cask whose artifacts mise cannot
+        // parse (an AppImage, say) is unavailable there, not a failure that
+        // hides the state of every other package in the list.
+        Err(err) if cfg!(target_os = "linux") => {
+            return Ok(PackageState::unavailable(err.to_string()));
+        }
+        Err(err) => return Err(err),
+    };
     if let Some(state) = platform_unavailable_state(cask, &artifacts) {
         return Ok(state);
     }
     let installed = mise_installed_cask_version(cask)?;
+    // Older receipts can record the wrapper link even when the executable it
+    // invokes was never copied from the staging directory.
+    if installed.as_deref() == Some(cask.version.as_str())
+        && command_wrapper_needs_repair(cask, &artifacts)?
+    {
+        return Ok(PackageState::Missing);
+    }
     // A retarget leaves the recorded version matching while the declared app
     // is not installed anywhere, so reporting it installed would hide work
     // that apply still has to do.
@@ -811,36 +834,82 @@ pub(super) fn cask_directory_digest(root: &Path) -> Result<String> {
         .into_iter()
         .collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by(|a, b| a.path().cmp(b.path()));
+    let paths = entries
+        .iter()
+        .map(|entry| entry.path())
+        .filter(|path| *path != root)
+        .collect::<Vec<_>>();
+    // Hashing file bytes dominates for a large bundle, so entries are measured
+    // on several threads. Each thread owns a contiguous chunk and the results
+    // are folded into the digest in sorted order, so the digest is unchanged.
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8);
+    let chunk_size = paths.len().div_ceil(threads).max(1);
+    let measured = std::thread::scope(|scope| {
+        let handles = paths
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|path| measure_entry(root, path))
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        // Join every worker before looking at any result, so an early error
+        // does not leave a later worker to be joined (and re-panicked) by the
+        // scope itself.
+        let joined = handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| bail!("brew-cask: fingerprint thread panicked"))
+            })
+            .collect::<Vec<_>>();
+        joined.into_iter().collect::<Result<Vec<_>>>()
+    })?;
     let mut digest = Sha256::new();
-    for entry in entries {
-        let path = entry.path();
-        let relative = path.strip_prefix(root)?;
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
-        let metadata = path.symlink_metadata()?;
-        digest.update([if metadata.file_type().is_symlink() {
-            b'l'
-        } else if metadata.is_dir() {
-            b'd'
-        } else if metadata.is_file() {
-            b'f'
-        } else {
-            bail!(
-                "brew-cask: unsupported directory entry '{}'",
-                path.display()
-            );
+    for (relative, entry) in measured.into_iter().flatten() {
+        digest.update([match entry {
+            DigestEntry::Symlink(_) => b'l',
+            DigestEntry::Directory => b'd',
+            DigestEntry::File(_) => b'f',
         }]);
         hash_digest_field(&mut digest, relative.as_os_str().as_encoded_bytes());
-        if metadata.file_type().is_symlink() {
-            let target = std::fs::read_link(path)?;
-            hash_digest_field(&mut digest, target.as_os_str().as_encoded_bytes());
-        } else if metadata.is_dir() {
-        } else if metadata.is_file() {
-            hash_digest_field(&mut digest, hash::file_hash_sha256(path, None)?.as_bytes());
+        match entry {
+            DigestEntry::Symlink(target) => hash_digest_field(&mut digest, &target),
+            DigestEntry::Directory => {}
+            DigestEntry::File(hash) => hash_digest_field(&mut digest, hash.as_bytes()),
         }
     }
     Ok(hex::encode(digest.finalize()))
+}
+
+/// Measure one entry under `root` for [`cask_directory_digest`].
+fn measure_entry(root: &Path, path: &Path) -> Result<(PathBuf, DigestEntry)> {
+    let relative = path.strip_prefix(root)?.to_path_buf();
+    let metadata = path.symlink_metadata()?;
+    let entry = if metadata.file_type().is_symlink() {
+        DigestEntry::Symlink(
+            std::fs::read_link(path)?
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec(),
+        )
+    } else if metadata.is_dir() {
+        DigestEntry::Directory
+    } else if metadata.is_file() {
+        DigestEntry::File(hash::file_hash_sha256(path, None)?)
+    } else {
+        bail!(
+            "brew-cask: unsupported directory entry '{}'",
+            path.display()
+        );
+    };
+    Ok((relative, entry))
 }
 
 /// What a directory entry contributes to the digest.
@@ -1438,6 +1507,15 @@ pub(super) fn cask_prune_plan_from_tokens(
             plan.skipped.push(CaskPruneSkip {
                 token,
                 reason: "an incomplete cask transaction is pending".to_string(),
+                forceable: false,
+            });
+            continue;
+        }
+        if !receipt.pkg_ids.is_empty() {
+            plan.skipped.push(CaskPruneSkip {
+                token,
+                reason: "mise cannot uninstall pkg artifacts. Follow the vendor's uninstall instructions"
+                    .to_string(),
                 forceable: false,
             });
             continue;

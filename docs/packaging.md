@@ -24,7 +24,7 @@ disabled for this install, update mise the same way you installed it".
 
 | Feature             | Effect                                                                                 |
 | ------------------- | -------------------------------------------------------------------------------------- |
-| `native-tls`        | TLS through the platform library, which is OpenSSL on Linux                            |
+| `native-tls`        | TLS through the platform library, which is OpenSSL on Linux (not used on macOS)        |
 | `vfox/vendored-lua` | Compiles the Lua 5.1 that vfox plugins run on; without it, mise links a system Lua 5.1 |
 | `self_update`       | The `mise self-update` implementation                                                  |
 
@@ -33,7 +33,9 @@ The `rustls` and `rustls-native-roots` features use rustls in place of
 `--no-default-features` and `rustls-native-roots` in the feature list (see
 `scripts/build-tarball.sh` for the complete list, which also includes
 `self_update`, `vfox/vendored-lua` and per-target extras), so they use rustls
-for TLS. Both TLS choices verify certificates against the operating system's trust store; see
+for TLS. On macOS, mise's HTTP clients use rustls with either choice, because
+the platform library there does not support TLS 1.3, which some servers require.
+Both TLS choices verify certificates against the operating system's trust store; see
 [How does mise handle TLS certificates?](/faq.html#tls-certificates).
 
 The build needs Rust at or above the `rust-version` in `Cargo.toml`, a C
@@ -70,14 +72,15 @@ prefix:
 - `lib/mise/.disable-self-update` (the AUR `mise-bin` package uses this one)
 - `lib64/mise/.disable-self-update`
 
-## WinGet
+## WinGet {#winget}
 
-mise recognizes a WinGet install by its executable path
-(`...\Microsoft\WinGet\Packages\` or `...\Microsoft\WinGet\Links\` for a per-user install, `C:\Program Files\WinGet\Packages\` or `...\Links\` for a machine-scope one) and turns
-self-update off, since replacing a WinGet-managed binary stops WinGet from
-updating or removing the package. mise tells the user to run
-`winget upgrade jdx.mise` instead. `MISE_SELF_UPDATE_AVAILABLE=true` turns
-self-update back on.
+mise recognizes a WinGet install by its executable path and turns self-update
+off, since replacing a WinGet-managed binary stops WinGet from updating or
+removing the package. The path is `...\Microsoft\WinGet\Packages\` or
+`...\Microsoft\WinGet\Links\` for a per-user install, and
+`C:\Program Files\WinGet\Packages\` or `...\Links\` for a machine-scope one.
+mise tells the user to run `winget upgrade jdx.mise` instead.
+`MISE_SELF_UPDATE_AVAILABLE=true` turns self-update back on.
 
 ## Ship update instructions {#ship-update-instructions}
 

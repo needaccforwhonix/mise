@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::args::ToolArg;
+use crate::args::{BackendArg, ToolArg};
 use crate::config::Settings;
 use crate::config::{Config, SettingsExt};
 use crate::errors::split_install_result;
@@ -20,7 +20,7 @@ use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::ui::progress_report::ProgressIcon;
 use crate::ui::resolve_progress;
 use crate::{config, env, exit, hooks};
-use eyre::Result;
+use eyre::{Result, eyre};
 use itertools::Itertools;
 use jiff::Timestamp;
 use path_absolutize::Absolutize;
@@ -144,6 +144,54 @@ pub(crate) struct Install {
     yes: bool,
 }
 
+/// Whether the argument spells its own `os` option, which then overrides the config's.
+pub(crate) fn names_os(ta: &ToolArg) -> bool {
+    // Only an option typed on the command line counts, not one an alias or config supplies.
+    ta.ba.explicit_opts().is_some_and(|opts| opts.os.is_some())
+}
+
+/// Reject a named tool its `os` option excludes from this platform: the argument's own
+/// option when it has one, else what the config says.
+pub(crate) fn check_named_os(ta: &ToolArg, configured: Vec<ToolRequest>) -> Result<()> {
+    if names_os(ta) {
+        let tr = match &ta.tvr {
+            Some(tr) => tr.clone(),
+            None => ToolRequest::new(ta.ba.clone(), "latest", ToolSource::Argument)?,
+        };
+        reject_os_excluded(vec![tr])?;
+    } else {
+        reject_os_excluded(configured)?;
+    }
+    Ok(())
+}
+
+/// Drop requests the tool's `os` option excludes from this platform. A named
+/// tool with no supported request left is an error, so it never reaches the
+/// backend; a tool with some supported requests installs those.
+pub(crate) fn reject_os_excluded(requests: Vec<ToolRequest>) -> Result<Vec<ToolRequest>> {
+    let (supported, excluded): (Vec<_>, Vec<_>) =
+        requests.into_iter().partition(|tr| tr.is_os_supported());
+    for tr in &excluded {
+        if supported.iter().any(|s| s.ba().short == tr.ba().short) {
+            continue;
+        }
+        let os = tr.os().as_ref().map(|os| os.join(", ")).unwrap_or_default();
+        if os.is_empty() {
+            eyre::bail!(
+                "{} is not available on {}",
+                tr.ba().short,
+                *crate::platform::OS
+            );
+        }
+        eyre::bail!(
+            "{} is not available on {}: its `os` option lists {os}",
+            tr.ba().short,
+            *crate::platform::OS
+        );
+    }
+    Ok(supported)
+}
+
 impl Install {
     /// a bare `mise install` (install everything missing from config), as run
     /// by `mise bootstrap`
@@ -171,7 +219,12 @@ impl Install {
             set_cli_minimum_release_age_cutoff(cutoff);
         }
         super::lock::skip_lockfile_updates_when_tasks_fail();
-        let config = Config::get().await?;
+        let mut config = Config::get().await?;
+        if self.tool.is_none() && !self.monorepo {
+            // Plugins decide which idiomatic version files map to their tool, so
+            // install them before the tool requests are built.
+            config = Toolset::install_config_plugins_and_reload(config, self.is_dry_run()).await?;
+        }
         if !self.is_dry_run() && !Settings::get().generate_lockfiles() {
             crate::lockfile::migrate_monorepo_lockfiles(&config, false)?;
         }
@@ -267,6 +320,11 @@ impl Install {
                 .await
             {
                 Ok(statuses) => {
+                    // an entry that could not be resolved is a transient
+                    // failure as well: it must not start the 24h throttle
+                    if statuses.iter().any(|s| s.state.is_unresolved()) {
+                        all_queries_ok = false;
+                    }
                     missing += statuses
                         .iter()
                         .filter(|s| {
@@ -274,6 +332,7 @@ impl Install {
                                 == crate::system::packages::PackageDesiredState::Present
                                 && !s.state.is_installed()
                                 && !s.state.is_unavailable()
+                                && !s.state.is_unresolved()
                         })
                         .count();
                 }
@@ -372,12 +431,41 @@ impl Install {
             .filter(|t| !configured_tools.contains(*t))
             .cloned()
             .collect();
+        // `tool@version` replaces the configured request, dropping its `os` option, so judge
+        // a named tool by what the config files say about it.
+        for ta in ToolArg::double_tool_condition(&expanded_runtimes)?
+            .iter()
+            .filter(|ta| ta.tvr.is_some() || names_os(ta))
+        {
+            // The highest-precedence config file that lists the tool decides. Monorepo
+            // projects are siblings, so the union of their effective requests decides.
+            let configured = match &monorepo_union {
+                Some(union) => union
+                    .tool_request_set
+                    .tools
+                    .get(ta.ba.as_ref())
+                    .cloned()
+                    .unwrap_or_default(),
+                None => configured_config_files
+                    .values()
+                    .find_map(|cf| {
+                        cf.to_tool_request_set()
+                            .ok()?
+                            .tools
+                            .get(ta.ba.as_ref())
+                            .cloned()
+                    })
+                    .unwrap_or_default(),
+            };
+            check_named_os(ta, configured)?;
+        }
         let mut ts: Toolset = trs.filter_by_tool(tools).into();
         extend_toolset(&mut ts, &task_requests);
         let mut tool_versions = self.get_requested_tool_versions(&ts, &expanded_runtimes)?;
         tool_versions.extend(task_requests);
         dedup_tool_requests(&mut tool_versions);
         ensure_compatible_install_requests(&tool_versions)?;
+        let targeted_dirs = self.targeted_tool_dirs(tool_versions.iter().map(|tr| &**tr.ba()))?;
         let (mut versions, install_error) = if tool_versions.is_empty() {
             warn!("no runtimes to install");
             warn!("specify a version with `mise install <TOOL>@<VERSION>`");
@@ -417,43 +505,49 @@ impl Install {
 
         versions.retain(|tv| tv.install_satisfied != Some(true));
 
-        if install_error.is_ok() || !versions.is_empty() {
-            // because we may be installing a tool that is not in config, we need to restore the original tool args and reset everything
-            env::TOOL_ARGS
-                .write()
-                .unwrap()
-                .clone_from(&original_tool_args);
-            let config = Config::reset().await?;
-            let rebuild_config = self.effective_config(&config, None).await?;
-            let ts_owned;
-            let ts = if self.monorepo {
-                ts_owned =
-                    Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
-                &ts_owned
-            } else {
-                rebuild_config
-                    .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
-                    .await?
-            };
-            let current_versions = ts.list_current_versions();
-            // Match the configured package and options, not graph identity: accepting
-            // an edited sidecar deliberately changes the installed graph identity.
-            versions.retain(|tv| {
-                current_versions.iter().any(|(_, cv)| {
-                    tv.ba() == cv.ba()
-                        && tv.version == cv.version
-                        && tv.request.options() == cv.request.options()
-                })
-            });
+        let rebuild_result = if install_error.is_ok() || !versions.is_empty() {
+            async {
+                // because we may be installing a tool that is not in config, we need to restore the original tool args and reset everything
+                env::TOOL_ARGS
+                    .write()
+                    .unwrap()
+                    .clone_from(&original_tool_args);
+                let config = Config::reset().await?;
+                let rebuild_config = self.effective_config(&config, None).await?;
+                let ts_owned;
+                let ts = if self.monorepo {
+                    ts_owned =
+                        Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
+                    &ts_owned
+                } else {
+                    rebuild_config
+                        .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
+                        .await?
+                };
+                let current_versions = ts.list_current_versions();
+                // Match the configured package and options, not graph identity: accepting
+                // an edited sidecar deliberately changes the installed graph identity.
+                versions.retain(|tv| {
+                    current_versions.iter().any(|(_, cv)| {
+                        tv.ba() == cv.ba()
+                            && tv.version == cv.version
+                            && tv.request.options() == cv.request.options()
+                    })
+                });
 
-            config::rebuild_shims_and_runtime_symlinks(
-                &rebuild_config,
-                ts,
-                &versions,
-                crate::lockfile::LockfileUpdateMode::Normal,
-            )
-            .await?;
-        }
+                config::rebuild_shims_and_runtime_symlinks_targeting(
+                    &rebuild_config,
+                    ts,
+                    &versions,
+                    &targeted_dirs,
+                    crate::lockfile::LockfileUpdateMode::Normal,
+                )
+                .await
+            }
+            .await
+        } else {
+            Ok(())
+        };
 
         // Warn about tools that were installed but not in any config file.
         // Restrict to tools that actually installed — a tool whose install
@@ -463,7 +557,9 @@ impl Install {
             .into_iter()
             .filter(|t| installed_shorts.contains(t))
             .collect();
-        if !inactive_tools.is_empty() {
+        // With --no-config there is no config file to add them to, as when bootstrap installs
+        // tools as another account.
+        if !inactive_tools.is_empty() && !Settings::no_config() {
             let tool_list = inactive_tools.join(", ");
             let use_cmds: Vec<String> = inactive_tools
                 .iter()
@@ -480,24 +576,41 @@ impl Install {
             );
         }
 
-        install_error?;
-        Ok(())
+        combine_install_and_rebuild(install_error, rebuild_result)
     }
 
-    fn install_opts(&self) -> Result<InstallOptions> {
-        let install_dir = if self.system {
-            #[cfg(unix)]
-            if crate::system_install::under_sudo() {
-                warn!(
-                    "running mise with sudo can leave root-owned files in your home directory; run mise as your user and it will invoke sudo only to publish into the system directory"
-                );
-            }
+    /// The installs dir that `--system` or `--shared` names.
+    fn destination(&self) -> Result<Option<PathBuf>> {
+        let dir = if self.system {
             Some(Settings::get().system_installs_dir().to_path_buf())
         } else {
             self.shared.clone()
+        };
+        Ok(dir
+            .map(|path| path.absolutize().map(|path| path.into_owned()))
+            .transpose()?)
+    }
+
+    /// The dirs of `tools` in the `--system` or `--shared` destination, whose
+    /// runtime links this command repairs even when it installs nothing new there.
+    fn targeted_tool_dirs<'a>(
+        &self,
+        tools: impl Iterator<Item = &'a BackendArg>,
+    ) -> Result<Vec<PathBuf>> {
+        let Some(root) = self.destination()? else {
+            return Ok(vec![]);
+        };
+        Ok(tools.map(|ba| root.join(ba.tool_dir_name())).collect())
+    }
+
+    fn install_opts(&self) -> Result<InstallOptions> {
+        #[cfg(unix)]
+        if self.system && crate::system_install::under_sudo() {
+            warn!(
+                "running mise with sudo can leave root-owned files in your home directory; run mise as your user and it will invoke sudo only to publish into the system directory"
+            );
         }
-        .map(|path| path.absolutize().map(|path| path.into_owned()))
-        .transpose()?;
+        let install_dir = self.destination()?;
         Ok(InstallOptions {
             force: self.force,
             jobs: self.jobs,
@@ -522,6 +635,7 @@ impl Install {
                 defer_missing_lazy_tools: false,
                 defer_missing_lazy_online: false,
                 keep_moved_alias_pins: false,
+                locked: false,
             },
             dry_run: self.is_dry_run(),
             locked: Settings::get().locked,
@@ -544,17 +658,22 @@ impl Install {
         runtimes: &[ToolArg],
     ) -> Result<Vec<ToolRequest>> {
         let mut requests = vec![];
+        // Arguments that spell their own `os` were checked by `check_named_os`, and it
+        // overrides whatever the config says about the tool.
+        let mut overridden = vec![];
         for ta in ToolArg::double_tool_condition(runtimes)? {
+            let mut mine = vec![];
+            let named_os = names_os(&ta);
             match ta.tvr {
                 // user provided an explicit version
-                Some(tv) => requests.push(tv),
+                Some(tv) => mine.push(tv),
                 None => {
                     match ts.versions.get(ta.ba.as_ref()) {
                         // the tool is in config so fetch the params from config
                         // this may match multiple versions of one tool (e.g.: python)
                         Some(tvl) => {
                             for tvr in &tvl.requests {
-                                requests.push(tvr.clone());
+                                mine.push(tvr.clone());
                             }
                         }
                         // In normal install mode, a bare tool absent from config defaults to
@@ -565,12 +684,19 @@ impl Install {
                             }
                             let tvr =
                                 ToolRequest::new(ta.ba.clone(), "latest", ToolSource::Argument)?;
-                            requests.push(tvr);
+                            mine.push(tvr);
                         }
                     }
                 }
             }
+            if named_os {
+                overridden.extend(mine);
+            } else {
+                requests.extend(mine);
+            }
         }
+        let mut requests = reject_os_excluded(requests)?;
+        requests.extend(overridden);
         Ok(requests)
     }
 
@@ -706,7 +832,7 @@ impl Install {
                     ts,
                     Hooks::Postinstall,
                     None,
-                    Some(&[]),
+                    Some(hooks::HookTools::Installed(&[])),
                     self.is_dry_run(),
                     false,
                 )
@@ -743,42 +869,48 @@ impl Install {
             .into_iter()
             .filter(|tv| tv.install_satisfied != Some(true))
             .collect::<Vec<_>>();
-        if install_error.is_ok() || !versions.is_empty() {
+        let rebuild_result = if install_error.is_ok() || !versions.is_empty() {
             measure!("rebuild_shims_and_runtime_symlinks", {
-                let rebuild_config = self.effective_config(&install_config, None).await?;
-                let ts_owned;
-                let ts = if self.monorepo {
-                    ts_owned =
-                        Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone()).await?;
-                    &ts_owned
-                } else {
-                    rebuild_config
-                        .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
-                        .await?
-                };
-                let current_versions = ts.list_current_versions();
-                let versions = versions
-                    .iter()
-                    .filter(|tv| {
-                        current_versions.iter().any(|(_, current)| {
-                            tv.ba() == current.ba()
-                                && tv.version == current.version
-                                && tv.request.options() == current.request.options()
+                async {
+                    let rebuild_config = self.effective_config(&install_config, None).await?;
+                    let ts_owned;
+                    let ts = if self.monorepo {
+                        ts_owned =
+                            Self::resolved_toolset_from_trs(&rebuild_config, base_trs.clone())
+                                .await?;
+                        &ts_owned
+                    } else {
+                        rebuild_config
+                            .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
+                            .await?
+                    };
+                    let current_versions = ts.list_current_versions();
+                    let versions = versions
+                        .iter()
+                        .filter(|tv| {
+                            current_versions.iter().any(|(_, current)| {
+                                tv.ba() == current.ba()
+                                    && tv.version == current.version
+                                    && tv.request.options() == current.request.options()
+                            })
                         })
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                config::rebuild_shims_and_runtime_symlinks(
-                    &rebuild_config,
-                    ts,
-                    &versions,
-                    crate::lockfile::LockfileUpdateMode::Normal,
-                )
-                .await?;
-            });
-        }
-        install_error?;
-        Ok(())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    config::rebuild_shims_and_runtime_symlinks_targeting(
+                        &rebuild_config,
+                        ts,
+                        &versions,
+                        &self.targeted_tool_dirs(trs.tools.keys().map(|ba| &**ba))?,
+                        crate::lockfile::LockfileUpdateMode::Normal,
+                    )
+                    .await
+                }
+                .await
+            })
+        } else {
+            Ok(())
+        };
+        combine_install_and_rebuild(install_error, rebuild_result)
     }
 
     async fn effective_config(
@@ -804,6 +936,18 @@ impl Install {
         ts.resolve_with_opts(config, &ResolveOptions::without_lockfile_warnings())
             .await?;
         Ok(ts)
+    }
+}
+
+/// Report a failed install ahead of a failure in the shim and lockfile rebuild
+/// that follows it. The rebuild refuses to write lockfiles after any failed
+/// install, so without this its generic "previous lockfiles were preserved"
+/// error would replace the reason the tool failed to install.
+fn combine_install_and_rebuild(install: Result<()>, rebuild: Result<()>) -> Result<()> {
+    match (install, rebuild) {
+        (Err(install), Err(rebuild)) => Err(eyre!("{install:#}\n{rebuild:#}")),
+        (Err(install), Ok(())) => Err(install),
+        (Ok(()), rebuild) => rebuild,
     }
 }
 

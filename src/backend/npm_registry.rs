@@ -42,14 +42,7 @@ static CLIENT: Lazy<std::result::Result<RegistryClient, String>> = Lazy::new(|| 
     // mise's rather than standalone aube's.
     crate::backend::aube_host::init();
     let config = CONFIG.clone();
-    let settings = Settings::get();
-    let mode = if settings.offline() {
-        NetworkMode::Offline
-    } else if settings.prefer_offline() {
-        NetworkMode::PreferOffline
-    } else {
-        NetworkMode::Online
-    };
+    let mode = network_mode();
     // Create the on-disk packument cache dir once here (client init runs at
     // most once per process) rather than on every async fetch — keeps the
     // blocking mkdir + its sync lock off the Tokio worker in the hot path.
@@ -66,6 +59,25 @@ static CLIENT: Lazy<std::result::Result<RegistryClient, String>> = Lazy::new(|| 
             msg
         })
 });
+
+fn network_mode() -> NetworkMode {
+    let settings = Settings::get();
+    if settings.offline() {
+        NetworkMode::Offline
+    } else if settings.prefer_offline() {
+        NetworkMode::PreferOffline
+    } else {
+        NetworkMode::Online
+    }
+}
+
+/// Whether this process answers from a cached packument however old it is.
+/// In the offline modes aube-registry returns any cached copy without asking
+/// the registry, so what mise derives from it (a version list, the `latest`
+/// dist-tag) may be days old and must not be saved as if it were just fetched.
+pub(crate) fn serves_unrevalidated_packuments() -> bool {
+    network_mode() != NetworkMode::Online
+}
 
 fn client() -> Result<&'static RegistryClient> {
     CLIENT.as_ref().map_err(|err| eyre::eyre!("{err}"))
@@ -188,6 +200,36 @@ pub(crate) fn is_public_registry(registry: &str) -> bool {
     registry.trim_end_matches('/') == "https://registry.npmjs.org"
 }
 
+/// Whether `npm.provenance_mirrors` lists `registry` as a mirror of the public
+/// registry, attestations included.
+pub(crate) fn is_provenance_mirror(registry: &str) -> bool {
+    is_listed_registry(registry, &Settings::get().npm.provenance_mirrors)
+}
+
+fn is_listed_registry(registry: &str, listed: &[String]) -> bool {
+    let registry = registry.trim_end_matches('/');
+    listed
+        .iter()
+        .any(|entry| entry.trim_end_matches('/') == registry)
+}
+
+/// GET `url` from the registry `.npmrc` routes `name` to, with the TLS, proxy
+/// and credentials it gives that registry, as aube sends its metadata and
+/// tarball requests. An HTTP error status is returned as the
+/// [`reqwest::Error`] that carries it.
+pub(crate) async fn get_text_for_package(name: &str, url: &str) -> Result<String> {
+    eyre::ensure!(!Settings::get().offline(), "offline mode is enabled");
+    let response = client()?
+        .authed_request_for_package(reqwest::Method::GET, url, CONFIG.registry_for(name), name)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await?
+        .error_for_status()?;
+    // Bounded in size and by `http_download_timeout`, as mise's own requests
+    // are, so a mirror that stalls mid-body cannot hold the install.
+    Ok(mise_util::http::buffer_body(response).await?.text().await?)
+}
+
 /// Download the exact npm registry tarball for a package version, honoring
 /// user npm registry and authentication configuration.
 pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> Result<()> {
@@ -204,7 +246,25 @@ pub(crate) async fn download_tarball(name: &str, version: &str, path: &Path) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::sort_versions;
+    use super::{is_listed_registry, sort_versions};
+
+    #[test]
+    fn a_listed_registry_matches_with_or_without_a_trailing_slash() {
+        let listed = ["https://npm.example.com/api/npm/remote/".to_string()];
+        assert!(is_listed_registry(
+            "https://npm.example.com/api/npm/remote",
+            &listed
+        ));
+        assert!(is_listed_registry(
+            "https://npm.example.com/api/npm/remote/",
+            &listed
+        ));
+        assert!(!is_listed_registry(
+            "https://npm.example.com/api/npm/",
+            &listed
+        ));
+        assert!(!is_listed_registry("https://registry.npmjs.org/", &[]));
+    }
 
     #[test]
     fn sort_versions_supports_npm_safe_integer_components() {

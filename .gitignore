@@ -36,6 +36,8 @@ testResults.xml
 .mise/*
 # mise lock writes npm dependency graphs here; mise.lock references them.
 !.mise/locks/
+# installing a locked npm tool leaves its node_modules (with aube's own lockfile) beside the graph
+**/.mise/locks/**/node_modules/
 comment.md
 
 .claude/settings.local.json
@@ -44,3 +46,5 @@ comment.md
 /docs/.vitepress/showreel-capture/out/
 /docs/.vitepress/showreel-capture/__pycache__/
 /docs/.vitepress/showreel-bed/__pycache__/
+# scratch directory of the render:usage task
+/.render-usage.*/

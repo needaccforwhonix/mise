@@ -14,15 +14,28 @@ Show the state of every configured bootstrap part
 
 Lists secret inputs, packages, accounts, files and directories, services,
 the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-and the system dependencies of those tools, without changing anything.
+macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+login shell, `[tools]`, and the system dependencies of those tools, without
+changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
+`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.
 
 ## Flags
 - **`-J --json`** — Output in JSON format
+- **`--last-applied`** — Show only the record of the last successful `mise bootstrap` apply
+
+  Every apply that finishes without an error records the mise version,
+  time, user, config environments, a hash of the loaded config files, the
+  source commit for a `mise bootstrap remote` run, and resource counts per
+  kind. The record is kept in `/var/db/mise/bootstrap/last-applied.json`
+  (macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
+  can write there without a password prompt, and in
+  `$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
+  shown. With `--json`, prints `null` when there is none. No bootstrap
+  configuration is read or checked.
 - **`--missing`** — Exit with status 1 if anything differs from the config (all entries are still listed)
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
 - **`-h --help`** — Print help
@@ -45,6 +58,12 @@ Print the state as JSON
 
 ```
 mise bootstrap status --json
+```
+
+Show only when bootstrap last applied, by whom, and what it changed
+
+```
+mise bootstrap status --last-applied
 ```
 
 <!-- generated reference navigation -->

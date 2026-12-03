@@ -293,8 +293,9 @@ impl Doctor {
         self.analyze_native_shim_template();
         self.analyze_plugins();
         self.analyze_env_modules(&config);
+        self.analyze_package_json_files(&config);
         self.analyze_plugin_drift(&config);
-        self.analyze_backend_mismatches();
+        self.analyze_backend_mismatches().await;
         self.analyze_system_deps(ts).await;
         self.analyze_new_version().await;
         self.analyze_tool_updates().await;
@@ -444,7 +445,7 @@ impl Doctor {
         }
 
         self.analyze_plugins();
-        self.analyze_backend_mismatches();
+        self.analyze_backend_mismatches().await;
         if let Ok(config) = Config::get().await {
             self.analyze_plugin_drift(&config);
             if let Ok(ts) = config.get_toolset().await {
@@ -645,6 +646,7 @@ impl Doctor {
             }
         }
         self.analyze_env_modules(config);
+        self.analyze_package_json_files(config);
 
         if !env::is_activated() && !shims_on_path() {
             let shims = style::ncyan(display_path(dirs::shims()));
@@ -684,6 +686,24 @@ impl Doctor {
         self.analyze_system_login_shell(config).await?;
 
         Ok(())
+    }
+
+    /// A malformed `package.json` that mise reads as a version file is skipped without a message
+    /// at runtime, so say so here.
+    fn analyze_package_json_files(&mut self, config: &Arc<Config>) {
+        for path in config.config_files.keys() {
+            if !crate::config::config_file::idiomatic_version::package_json::is_package_json(path) {
+                continue;
+            }
+            if let Some(problem) =
+                crate::config::config_file::idiomatic_version::package_json::problem(path)
+            {
+                self.warnings.push(format!(
+                    "{} is not valid, so mise ignores the versions it declares: {problem}",
+                    display_path(path)
+                ));
+            }
+        }
     }
 
     /// same diagnostics as [`Self::analyze_system_packages`] for `doctor -J`
@@ -731,8 +751,17 @@ impl Doctor {
                                 == crate::system::packages::PackageDesiredState::Present
                                 && !s.state.is_installed()
                                 && !s.state.is_unavailable()
+                                && !s.state.is_unresolved()
                         })
                         .count();
+                    for s in &statuses {
+                        if let Some(reason) = s.state.unresolved_reason() {
+                            self.warnings.push(format!(
+                                "could not resolve {name} system package {}: {reason}",
+                                s.request
+                            ));
+                        }
+                    }
                     total_missing += missing;
                     map.insert(
                         name.into(),
@@ -762,6 +791,7 @@ impl Doctor {
         &mut self,
         config: &Arc<Config>,
     ) -> Option<SystemDefaultsDiagnosis> {
+        self.check_macos_host(config);
         let defaults = crate::system::defaults_from_config(config);
         if defaults.is_empty() {
             return None;
@@ -796,6 +826,53 @@ impl Doctor {
                     requested,
                     error: err.to_string(),
                 })
+            }
+        }
+    }
+
+    /// Warn about `[bootstrap.settings.macos.power]` drift and failed
+    /// `[bootstrap.settings.macos.expect]` checks.
+    fn check_macos_host(&mut self, config: &Arc<Config>) {
+        use crate::system::{expect, power};
+        if power::is_available() {
+            match power::requests_from_config(config).and_then(|s| power::status(&s)) {
+                Ok(statuses) => {
+                    let differs = statuses
+                        .iter()
+                        .filter(|status| status.state != power::PowerState::Set)
+                        .count();
+                    if differs > 0 {
+                        self.warnings.push(format!(
+                            "{differs} macOS power setting(s) are out of sync, apply them with `mise bootstrap macos defaults apply`"
+                        ));
+                    }
+                }
+                Err(err) => self
+                    .warnings
+                    .push(format!("failed to check macOS power settings: {err}")),
+            }
+        }
+        let checks = match expect::from_config(config) {
+            Ok(checks) => checks,
+            Err(err) => {
+                self.warnings
+                    .push(format!("failed to read macOS host checks: {err}"));
+                return;
+            }
+        };
+        if expect::is_available() && !checks.is_empty() {
+            match expect::status(&checks) {
+                Ok(statuses) => {
+                    for status in statuses.iter().filter(|status| !status.ok) {
+                        self.warnings.push(format!(
+                            "macOS host check {} failed: expected {}, found {}; fix by hand: {}",
+                            status.name, status.expected, status.current, status.fix
+                        ));
+                    }
+                }
+                Err(err) => self
+                    .warnings
+                    .push(format!("failed to run macOS host checks: {err}")),
             }
         }
     }
@@ -1228,8 +1305,17 @@ impl Doctor {
                                 == crate::system::packages::PackageDesiredState::Present
                                 && !s.state.is_installed()
                                 && !s.state.is_unavailable()
+                                && !s.state.is_unresolved()
                         })
                         .count();
+                    for s in &statuses {
+                        if let Some(reason) = s.state.unresolved_reason() {
+                            self.warnings.push(format!(
+                                "could not resolve {name} system package {}: {reason}",
+                                s.request
+                            ));
+                        }
+                    }
                     lines.push(format!(
                         "{name}: {} requested, {missing} missing",
                         statuses.len()
@@ -1367,8 +1453,18 @@ impl Doctor {
         );
     }
 
-    fn analyze_backend_mismatches(&mut self) {
-        for (short, ist) in install_state::list_tools().iter() {
+    async fn analyze_backend_mismatches(&mut self) {
+        self.warnings
+            .extend(backend_mismatch_warnings(&install_state::list_tools()).await);
+    }
+}
+
+async fn backend_mismatch_warnings(
+    tools: &std::collections::BTreeMap<String, install_state::InstallStateTool>,
+) -> Vec<String> {
+    let mut warnings = vec![];
+    {
+        for (short, ist) in tools.iter() {
             // Skip plugin-based tools (they use the plugin as backend)
             if install_state::get_plugin_type(short).is_some() {
                 continue;
@@ -1378,6 +1474,13 @@ impl Doctor {
             let Some(stored_full) = &ist.full else {
                 continue;
             };
+
+            // A `packageManager` checksum forces the backend that publishes the
+            // checksummed artifact for one request. Every install from that file
+            // records it again, so switching would never stick.
+            if crate::args::recorded_by_checksum_backend(short, Some(stored_full)) {
+                continue;
+            }
 
             // Get registry entry, skip if not in registry
             let Some(rt) = REGISTRY.get(short.as_str()) else {
@@ -1407,6 +1510,11 @@ impl Doctor {
             let Some(registry_full) = recommended.first() else {
                 continue;
             };
+            // Both remedies below replace the installs, so there is no advice
+            // to give when the recommended backend cannot install one here.
+            if recommends_unsupported_backend(short, &ist.versions, &per_version).await {
+                continue;
+            }
             let msg = if ist.explicit_backend {
                 formatdoc!(
                     r#"tool '{short}' installed with explicit backend '{stored_full}'
@@ -1422,10 +1530,35 @@ impl Doctor {
                        If it is not locked, run: mise uninstall --all {short} && mise install {short}"#
                 )
             };
-            self.warnings.push(msg);
+            warnings.push(msg);
         }
     }
+    warnings
+}
 
+/// Whether the backend the registry recommends for any of `versions` cannot
+/// install it on this platform. `per_version` holds each version's registry
+/// backends, in the same order.
+async fn recommends_unsupported_backend(
+    short: &str,
+    versions: &[String],
+    per_version: &[Vec<&str>],
+) -> bool {
+    for (version, backends) in versions.iter().zip(per_version) {
+        let Some(full) = backends.first() else {
+            continue;
+        };
+        if let Some(reason) =
+            crate::backend::platform_unsupported_reason(short, full, version).await
+        {
+            debug!("not recommending {full} for {short}@{version}: {reason}");
+            return true;
+        }
+    }
+    false
+}
+
+impl Doctor {
     async fn paths(&mut self, ts: &Toolset) -> eyre::Result<Vec<PathBuf>> {
         let config = Config::get().await?;
         let env = ts.full_env(&config).await?;
@@ -1749,6 +1882,7 @@ fn plugin_type_name(plugin_type: PluginType) -> &'static str {
         PluginType::Vfox => "vfox",
         PluginType::VfoxBackend => "vfox_backend",
         PluginType::Package => "package",
+        PluginType::BootstrapSettings => "bootstrap-settings",
     }
 }
 
@@ -1884,6 +2018,43 @@ mod tests {
             false
         ));
         assert!(!backend_matches_registry(&neovim, "cargo:neovim", true));
+    }
+
+    /// A `packageManager` checksum records the backend it forces, which the
+    /// registry does not recommend; doctor must not suggest a switch that the
+    /// next install from that file undoes. An unrelated mismatch still warns.
+    #[tokio::test]
+    async fn checksum_forced_backends_are_not_mismatches() {
+        use crate::toolset::install_state::InstallStateTool;
+        let record = |short: &str, full: &str| {
+            (
+                short.to_string(),
+                InstallStateTool {
+                    short: short.to_string(),
+                    full: Some(full.to_string()),
+                    versions: vec![],
+                    explicit_backend: false,
+                    opts: Default::default(),
+                    installs_path: None,
+                },
+            )
+        };
+        let forced: std::collections::BTreeMap<_, _> = [
+            record("yarn", "http:yarn"),
+            record("npm", "npm:npm"),
+            record("pnpm", "npm:pnpm"),
+            record("bun", "npm:bun"),
+        ]
+        .into();
+        assert_eq!(
+            super::backend_mismatch_warnings(&forced).await,
+            Vec::<String>::new()
+        );
+
+        let unrelated: std::collections::BTreeMap<_, _> = [record("yarn", "cargo:yarn")].into();
+        let warnings = super::backend_mismatch_warnings(&unrelated).await;
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("tool 'yarn' installed with backend 'cargo:yarn'"));
     }
 
     use crate::system::history::sync::run::SyncStatus;

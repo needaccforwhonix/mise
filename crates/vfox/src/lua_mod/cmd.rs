@@ -42,7 +42,50 @@ pub(crate) fn mod_cmd(lua: &Lua) -> LuaResult<()> {
     };
     os.set("execute", lua.create_function(os_execute)?)?;
     os.set("getenv", lua.create_function(os_getenv)?)?;
+    super::popen::mod_popen(lua)?;
     Ok(())
+}
+
+/// The directory hook children start in when the hook has been detached from
+/// the user's working directory (`Plugin::detach_cmds_from_cwd`), or `None` when
+/// they start in mise's own working directory.
+pub(super) fn detached_cwd(lua: &Lua) -> LuaResult<Option<String>> {
+    lua.named_registry_value::<Option<String>>("mise_cmd_cwd")
+}
+
+/// Variables that point git at a repository whatever its working directory is.
+const GIT_CONTEXT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+];
+
+fn remove_git_context_env(cmd: &mut Command) {
+    for key in GIT_CONTEXT_ENV {
+        cmd.env_remove(key);
+    }
+}
+
+/// Start `cmd` in the detached directory, without the variables that would
+/// select a repository again, when the hook has one. Runs after the mise env is
+/// applied and before the hook's own `cwd` and `env` options, which still win.
+fn apply_detached_cwd(lua: &Lua, cmd: &mut Command) -> LuaResult<()> {
+    if let Some(cwd) = detached_cwd(lua)? {
+        start_in(cmd, &cwd);
+    }
+    Ok(())
+}
+
+/// Start `cmd` in `cwd`, with a `PWD` naming it rather than the directory mise
+/// was started in, and without the variables that select a repository.
+pub(super) fn start_in(cmd: &mut Command, cwd: &str) {
+    cmd.current_dir(cwd);
+    cmd.env("PWD", cwd);
+    remove_git_context_env(cmd);
 }
 
 /// Parse the shared `(command)` / `(command, options)` signature.
@@ -85,6 +128,58 @@ fn timeout_from_options(options: Option<&Table>) -> LuaResult<Option<Duration>> 
     Duration::try_from_secs_f64(secs).map(Some).map_err(|e| {
         mlua::Error::RuntimeError(format!("timeout of {secs} seconds is out of range: {e}"))
     })
+}
+
+/// Read the `shell` option, falling back to [`cmd_shell`] when it is absent.
+///
+/// Anything but a list of strings naming a program raises: falling back would run
+/// a command written for one shell in another.
+fn shell_from_options(lua: &Lua, options: Option<&Table>) -> LuaResult<Vec<String>> {
+    let value = match options {
+        Some(options) => options.get::<mlua::Value>("shell")?,
+        None => mlua::Value::Nil,
+    };
+    let table = match value {
+        mlua::Value::Nil => return cmd_shell(lua),
+        mlua::Value::Table(table) => table,
+        other => return Err(invalid_shell(&format!("got a {}", other.type_name()))),
+    };
+    let mut entries = 0;
+    for pair in table.pairs::<mlua::Value, mlua::Value>() {
+        pair?;
+        entries += 1;
+    }
+    // Indexing 1..=entries finds both named keys and holes, either of which would
+    // otherwise drop arguments without a word.
+    let shell = (1..=entries)
+        .map(|index| match table.raw_get::<mlua::Value>(index)? {
+            mlua::Value::String(arg) => Ok(arg.to_str()?.to_string()),
+            mlua::Value::Nil => Err(invalid_shell("got a table that is not a list")),
+            other => Err(invalid_shell(&format!(
+                "item {index} is a {}",
+                other.type_name()
+            ))),
+        })
+        .collect::<LuaResult<Vec<_>>>()?;
+    if shell.first().is_none_or(|program| program.is_empty()) {
+        return Err(invalid_shell("it names no program"));
+    }
+    Ok(shell)
+}
+
+fn invalid_shell(problem: &str) -> mlua::Error {
+    mlua::Error::RuntimeError(format!(
+        "shell must be a list of strings such as {{ \"pwsh\", \"-Command\" }}, but {problem}"
+    ))
+}
+
+/// A command that could not be started, naming the program, which the `shell`
+/// option lets a plugin choose.
+fn spawn_error(cmd: &Command, err: std::io::Error) -> mlua::Error {
+    mlua::Error::RuntimeError(format!(
+        "Failed to execute command with {}: {err}",
+        cmd.get_program().to_string_lossy()
+    ))
 }
 
 /// `Instant::now() + timeout`, which panics on overflow for a large enough timeout.
@@ -213,16 +308,12 @@ fn output_with_timeout(
     command: &str,
 ) -> LuaResult<Output> {
     let Some(timeout) = timeout else {
-        return cmd
-            .output()
-            .map_err(|e| mlua::Error::RuntimeError(format!("Failed to execute command: {e}")));
+        return cmd.output().map_err(|e| spawn_error(cmd, e));
     };
     let deadline = deadline_from(timeout)?;
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| mlua::Error::RuntimeError(format!("Failed to execute command: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| spawn_error(cmd, e))?;
     let abandoned = Arc::new(AtomicBool::new(false));
     let stdout = Drain::new(child.stdout.take(), abandoned.clone());
     let stderr = Drain::new(child.stderr.take(), abandoned.clone());
@@ -247,15 +338,16 @@ fn status_with_timeout(
     command: &str,
 ) -> LuaResult<ExitStatus> {
     let Some(timeout) = timeout else {
-        return cmd
-            .status()
-            .map_err(|e| mlua::Error::RuntimeError(format!("Failed to execute command: {e}")));
+        return cmd.status().map_err(|e| spawn_error(cmd, e));
     };
     let deadline = deadline_from(timeout)?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| mlua::Error::RuntimeError(format!("Failed to execute command: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| spawn_error(cmd, e))?;
     wait_with_timeout(&mut child, deadline)?.ok_or_else(|| timed_out_error(command, timeout))
+}
+
+/// Whether `key` names `PWD`, which Windows spells in any case.
+fn is_pwd(key: &std::ffi::OsStr) -> bool {
+    key == "PWD" || (cfg!(windows) && key.eq_ignore_ascii_case("PWD"))
 }
 
 /// Apply the `cwd` and `env` options. Explicit env vars override the mise env.
@@ -265,6 +357,19 @@ fn apply_options(cmd: &mut Command, options: Option<&Table>) -> LuaResult<()> {
     };
     if let Ok(cwd) = options.get::<String>("cwd") {
         cmd.current_dir(Path::new(&cwd));
+        // A `PWD` set for the detached directory or by the hook environment
+        // would name the wrong directory now: point it at `cwd`, or drop it
+        // when `cwd` is relative and the child must work it out.
+        if cmd
+            .get_envs()
+            .any(|(key, value)| value.is_some() && is_pwd(key))
+        {
+            if Path::new(&cwd).is_absolute() {
+                cmd.env("PWD", &cwd);
+            } else {
+                cmd.env_remove("PWD");
+            }
+        }
     }
     if let Ok(env) = options.get::<Table>("env") {
         for pair in env.pairs::<String, String>() {
@@ -278,13 +383,14 @@ fn apply_options(cmd: &mut Command, options: Option<&Table>) -> LuaResult<()> {
 fn exec(lua: &Lua, args: mlua::MultiValue) -> LuaResult<String> {
     let (command, options) = parse_command_args(args, "cmd.exec")?;
 
-    let shell = cmd_shell(lua)?;
+    let shell = shell_from_options(lua, options.as_ref())?;
     let mut cmd = command_from_shell(&shell, &command)?;
 
     // Apply mise-constructed environment if available in Lua registry.
     // This ensures mise-managed tools are on PATH when called from env module hooks.
     let has_mise_env = apply_mise_env(lua, &mut cmd)?;
     debug!("[cmd.exec] command={command:?} shell={shell:?} has_mise_env={has_mise_env}");
+    apply_detached_cwd(lua, &mut cmd)?;
 
     apply_options(&mut cmd, options.as_ref())?;
 
@@ -318,10 +424,11 @@ fn exec(lua: &Lua, args: mlua::MultiValue) -> LuaResult<String> {
 /// `os.execute` — runs while the child has the terminal.
 fn stream(lua: &Lua, args: mlua::MultiValue) -> LuaResult<i64> {
     let (command, options) = parse_command_args(args, "cmd.stream")?;
-    let shell = cmd_shell(lua)?;
+    let shell = shell_from_options(lua, options.as_ref())?;
     let mut cmd = command_from_shell(&shell, &command)?;
     let has_mise_env = apply_mise_env(lua, &mut cmd)?;
     debug!("[cmd.stream] command={command:?} shell={shell:?} has_mise_env={has_mise_env}");
+    apply_detached_cwd(lua, &mut cmd)?;
     apply_options(&mut cmd, options.as_ref())?;
 
     // Interactive by definition, so all three descriptors go to the terminal.
@@ -372,7 +479,7 @@ fn run_under_terminal_lock(
 /// clearing the inherited environment first so the child sees exactly the env
 /// mise built. Returns true if it was applied; when `mise_env` is absent the
 /// command's inherited environment is left untouched (stock behavior).
-fn apply_mise_env(lua: &Lua, cmd: &mut Command) -> LuaResult<bool> {
+pub(super) fn apply_mise_env(lua: &Lua, cmd: &mut Command) -> LuaResult<bool> {
     if let Ok(mise_env) = lua.named_registry_value::<Table>("mise_env") {
         cmd.env_clear();
         for pair in mise_env.pairs::<String, String>() {
@@ -422,6 +529,7 @@ fn os_execute(lua: &Lua, command: Option<String>) -> LuaResult<i64> {
     let mut cmd = command_from_shell(&shell, &command)?;
     let has_mise_env = apply_mise_env(lua, &mut cmd)?;
     debug!("[os.execute] command={command:?} shell={shell:?} has_mise_env={has_mise_env}");
+    apply_detached_cwd(lua, &mut cmd)?;
     cmd.stdin(stdin_for(lua));
     // Shared, not exclusive: concurrent `os.execute` calls may overlap each other
     // as they always have, but none of them may overlap a `cmd.stream` child that
@@ -461,7 +569,7 @@ fn lookup_env_table(env: &Table, key: &str) -> LuaResult<Option<String>> {
     Ok(None)
 }
 
-fn cmd_shell(lua: &Lua) -> LuaResult<Vec<String>> {
+pub(super) fn cmd_shell(lua: &Lua) -> LuaResult<Vec<String>> {
     if let Ok(shell) = lua.named_registry_value::<Table>("mise_cmd_shell") {
         return shell.sequence_values::<String>().collect();
     }
@@ -476,7 +584,7 @@ fn default_cmd_shell() -> Vec<String> {
     }
 }
 
-fn command_from_shell(shell: &[String], command: &str) -> LuaResult<Command> {
+pub(super) fn command_from_shell(shell: &[String], command: &str) -> LuaResult<Command> {
     let (program, args) = shell.split_first().ok_or_else(|| {
         mlua::Error::RuntimeError("cmd.exec shell command cannot be empty".to_string())
     })?;
@@ -517,6 +625,13 @@ fn command_from_shell(shell: &[String], command: &str) -> LuaResult<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pwd_is_matched_in_any_case_only_on_windows() {
+        assert!(is_pwd("PWD".as_ref()));
+        assert_eq!(is_pwd("Pwd".as_ref()), cfg!(windows));
+        assert!(!is_pwd("OLDPWD".as_ref()));
+    }
 
     #[test]
     fn test_cmd() {
@@ -1028,5 +1143,93 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["-custom-arg".to_string(), "echo hello".to_string()]
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_shell_option_selects_the_shell() {
+        let lua = Lua::new();
+        mod_cmd(&lua).unwrap();
+        lua.load(
+            r#"
+            local cmd = require("cmd")
+            -- `printf` stands in for a shell: the command reaches it as one argument.
+            local out = cmd.exec("a $HOME b", { shell = { "printf", "[%s]" } })
+            assert(out == "[a $HOME b]", "unexpected output: " .. out)
+            local code = cmd.stream("exit 7", { shell = { "sh", "-e", "-c" } })
+            assert(code == 7, "expected 7, got " .. tostring(code))
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn test_shell_option_selects_the_shell_on_windows() {
+        let lua = Lua::new();
+        mod_cmd(&lua).unwrap();
+        lua.load(
+            r#"
+            local cmd = require("cmd")
+            local shell = { "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command" }
+            local out = cmd.exec('$x = "a b"; Write-Output "[$x]"', { shell = shell })
+            assert(out == "[a b]\r\n", "unexpected output: " .. out)
+            local code = cmd.stream("exit 7", { shell = shell })
+            assert(code == 7, "expected 7, got " .. tostring(code))
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_shell_option_rejects_anything_but_a_list_of_strings() {
+        let lua = Lua::new();
+        mod_cmd(&lua).unwrap();
+        lua.load(
+            r#"
+            local cmd = require("cmd")
+            local bad = {
+                "pwsh -Command",
+                true,
+                {},
+                { "" },
+                { "sh", 1 },
+                { "sh", nil, "-c" },
+                { "sh", flag = "-c" },
+            }
+            for i, shell in ipairs(bad) do
+                for _, run in ipairs({ cmd.exec, cmd.stream }) do
+                    local ok, err = pcall(run, "exit 0", { shell = shell })
+                    assert(not ok, "case " .. i .. " was accepted")
+                    assert(tostring(err):find("shell must be a list"), tostring(err))
+                end
+            end
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_shell_option_names_a_missing_program() {
+        let lua = Lua::new();
+        mod_cmd(&lua).unwrap();
+        lua.load(
+            r#"
+            local cmd = require("cmd")
+            local shell = { "mise-no-such-shell", "-c" }
+            for _, options in ipairs({ { shell = shell }, { shell = shell, timeout = 5 } }) do
+                for _, run in ipairs({ cmd.exec, cmd.stream }) do
+                    local ok, err = pcall(run, "exit 0", options)
+                    assert(not ok, "expected a spawn failure")
+                    assert(tostring(err):find("mise%-no%-such%-shell"), tostring(err))
+                end
+            end
+        "#,
+        )
+        .exec()
+        .unwrap();
     }
 }

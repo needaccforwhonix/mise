@@ -5,13 +5,14 @@ use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::defaults::HostScope;
-use crate::launchd::LaunchdTomlConfig;
+use crate::defaults::{DefaultsScope, HostScope};
+use crate::launchd::{LaunchdDaemonTomlConfig, LaunchdTomlConfig};
 use crate::schema::refs;
 use crate::systemd::SystemdTomlConfig;
 use crate::{
-    accounts, compose, firewall, login_items, managed_files, packages::PackageTomlConfig, remote,
-    repos, secrets, services_common as services, templating::Templated,
+    account_tools, accounts, compose, firewall, login_items, managed_files,
+    packages::PackageTomlConfig, remote, repos, secrets, services_common as services, ssh,
+    templating::Templated,
 };
 
 // The doc comments on these types are their descriptions in schema/mise.json, which editors show
@@ -48,12 +49,16 @@ pub struct BootstrapTomlConfig {
     #[serde(default)]
     #[schemars(schema_with = "plugin_urls")]
     pub plugins: IndexMap<String, String>,
-    /// system packages to install with `mise bootstrap packages apply`, keyed by "manager:package" (e.g. "apt:libssl-dev", "brew:postgresql@17", "dnf:openssl-devel", "pacman:base-devel")
+    /// system packages to install with `mise bootstrap packages apply`, keyed by "manager:package", or by a bare package name that mise installs with one manager chosen from system_packages.prefer (e.g. "apt:libssl-dev", "brew:postgresql@17", "dnf:openssl-devel", "pacman:base-devel")
     // String-keyed so configs using managers from newer mise versions (dnf, pacman, winget, ...)
     // parse fine on older ones.
     #[serde(default)]
-    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9_-]+:.+$"}))]
+    #[schemars(extend("propertyNames" = {"pattern": "^([A-Za-z0-9_-]+:.+|[^:\\s]+)$"}))]
     pub packages: IndexMap<String, PackageTomlConfig>,
+    /// entries declared once and applied once per item, such as one LaunchDaemon, directory and user per CI runner, keyed by a name for the block; the count can come from the host's inventory vars
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9_.-]+$"}))]
+    pub repeat: IndexMap<String, crate::repeat::RepeatTomlConfig>,
     /// git repositories to clone or update with `mise bootstrap repos apply`, keyed by target path
     #[serde(default)]
     pub repos: IndexMap<String, repos::RepoTomlConfig>,
@@ -92,7 +97,7 @@ pub struct BootstrapTomlConfig {
         "description": "secret name using ASCII letters, digits, '.', '_' or '-'"
     }))]
     pub secrets: IndexMap<String, secrets::SecretTomlConfig>,
-    /// [experimental] Linux groups that bootstrap creates or removes, keyed by group name
+    /// Linux groups that bootstrap creates or removes, keyed by group name
     #[serde(default)]
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$",
@@ -100,7 +105,7 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub groups: IndexMap<String, accounts::GroupTomlConfig>,
-    /// [experimental] Linux users that bootstrap creates or removes, keyed by user name
+    /// Linux users that bootstrap creates or removes, keyed by user name
     #[serde(default)]
     #[schemars(extend("propertyNames" = {
         "pattern": "^[A-Za-z_][A-Za-z0-9_-]*\\$?$",
@@ -108,6 +113,334 @@ pub struct BootstrapTomlConfig {
         "description": "at most 32 ASCII letters, digits, '_' or '-', starting with a letter or '_', with an optional trailing '$'"
     }))]
     pub users: IndexMap<String, accounts::UserTomlConfig>,
+    /// SSH trust: the keys that may log in as each user, and the current user's client Host entries
+    #[serde(default)]
+    pub ssh: ssh::SshTomlConfig,
+    /// tools that mise bootstrap installs as another account, keyed by account name
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {
+        "pattern": "^[A-Za-z_][A-Za-z0-9_.-]*\\$?$",
+        "description": "the name of an account on this machine"
+    }))]
+    pub tools: IndexMap<String, account_tools::AccountToolsTomlConfig>,
+    /// settings that mise bootstrap applies: the built-in git and macos, and each bootstrap settings plugin's, keyed by plugin name; which keys a plugin accepts is up to the plugin
+    // Raw tables: the plugin, not mise, knows their keys. mise flattens them to dotted keys.
+    // `plugin_settings` labels only the plugins' entries experimental.
+    #[serde(default)]
+    #[schemars(schema_with = "plugin_settings")]
+    pub settings: IndexMap<String, toml::Table>,
+}
+
+fn plugin_settings(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let macos = generator.subschema_for::<MacosSettingsTomlConfig>();
+    // Each TOML level is one Git level: a section, then a name or a subsection, then a name.
+    // Only a subsection may hold a dot, so a quoted "user.email" is not a section.
+    let git_value = serde_json::json!({"$ref": "#/$defs/bootstrap_git_value"});
+    let git_name = serde_json::json!({"pattern": "^[A-Za-z][A-Za-z0-9-]*$"});
+    let subsection = serde_json::json!({
+        "type": "object",
+        "description": "a Git subsection, such as url.\"git@github.com:\"",
+        "propertyNames": git_name,
+        "additionalProperties": git_value
+    });
+    let plugin = crate::experimental::BOOTSTRAP_SETTINGS
+        .label("settings for the bootstrap settings plugin of this name");
+    schemars::json_schema!({
+        "type": "object",
+        "propertyNames": {"pattern": "^[A-Za-z0-9_.-]+$"},
+        "properties": {
+            "macos": macos,
+            "git": {
+                "type": "object",
+                "description": "global Git configuration that `git config --global` writes, by section, such as user.email or url.\"git@github.com:\".insteadOf; `git` is built in, not a plugin",
+                "propertyNames": {"pattern": "^[A-Za-z0-9-]+$"},
+                "additionalProperties": {
+                    "type": "object",
+                    "description": "a Git section, such as user",
+                    "patternProperties": {
+                        "^[A-Za-z][A-Za-z0-9-]*$": {"anyOf": [git_value, subsection]}
+                    },
+                    "additionalProperties": subsection
+                }
+            }
+        },
+        "additionalProperties": {
+            "type": "object",
+            "description": plugin
+        }
+    })
+}
+
+/// `$defs/bootstrap_git_value`: the value of one Git key, under its section or subsection.
+pub(crate) fn git_value_schema() -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            {"type": "string"},
+            {"type": "boolean"},
+            {"type": "integer"},
+            // one array per type: mise rejects an array that mixes them
+            {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "every value of a key Git allows more than once, such as safe.directory; [] removes the key"
+            },
+            {
+                "type": "array",
+                "items": {"type": "boolean"},
+                "description": "every value of a key Git allows more than once"
+            },
+            {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "every value of a key Git allows more than once"
+            }
+        ]
+    })
+}
+
+/// macOS preferences, written the way `defaults write` writes them; `macos` is built in, not a plugin
+// The preference keys of `BootstrapMacosTomlConfig`, under their new home. `move_macos_settings`
+// moves them back there, so the rest of mise reads one place.
+#[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
+pub struct MacosSettingsTomlConfig {
+    /// Dock preferences (com.apple.dock)
+    #[serde(default)]
+    #[schemars(schema_with = "refs::bootstrap_macos_dock")]
+    pub dock: IndexMap<String, toml::Value>,
+    /// Finder preferences (com.apple.finder)
+    #[serde(default)]
+    #[schemars(schema_with = "refs::bootstrap_macos_finder")]
+    pub finder: IndexMap<String, toml::Value>,
+    /// keyboard preferences
+    #[serde(default)]
+    #[schemars(schema_with = "refs::bootstrap_macos_keyboard")]
+    pub keyboard: IndexMap<String, toml::Value>,
+    /// trackpad preferences
+    #[serde(default)]
+    #[schemars(schema_with = "refs::bootstrap_macos_trackpad")]
+    pub trackpad: IndexMap<String, toml::Value>,
+    /// any preference, by domain and key
+    #[serde(default)]
+    #[schemars(schema_with = "refs::bootstrap_macos_defaults")]
+    pub defaults: IndexMap<String, toml::Value>,
+    /// Explicit macOS preferences with a selectable host scope
+    #[serde(default)]
+    pub defaults_entries: Vec<BootstrapMacosDefaultsEntry>,
+    /// applications to open at login (System Settings > General > Login Items & Extensions)
+    #[serde(default)]
+    #[schemars(with = "Option<login_items::LoginItemsTomlConfig>")]
+    pub login_items: Option<MacosLoginItemsSettings>,
+    /// machine-wide power settings that `pmset -a` writes, keyed by pmset setting name, such as sleep = 0 or autorestart = true; mise writes only the values that differ, with sudo
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z][A-Za-z0-9]*$"}))]
+    pub power: IndexMap<String, MacosPowerValue>,
+    /// host state mise cannot set, because it needs a password or a person; status reports drift and apply fails with how to fix it by hand
+    #[serde(default)]
+    pub expect: MacosExpectTomlConfig,
+    /// Spotlight, the machine-wide search index; set with sudo
+    #[serde(default)]
+    pub spotlight: MacosSpotlightTomlConfig,
+}
+
+/// `[bootstrap.settings.macos.spotlight]`
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+pub struct MacosSpotlightTomlConfig {
+    /// whether Spotlight indexes the mounted volumes, as `mdutil -a -i on|off` sets it; false stops `mds_stores` from indexing build output on a CI machine
+    pub indexing: Option<bool>,
+}
+
+/// a pmset value: minutes or a number for sleep timers, or a boolean for an on/off setting, which mise writes as 1 or 0
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MacosPowerValue {
+    Bool(bool),
+    Int(i64),
+}
+
+impl MacosPowerValue {
+    /// The number pmset takes and prints for this value.
+    pub fn as_pmset(self) -> i64 {
+        match self {
+            Self::Bool(value) => i64::from(value),
+            Self::Int(value) => value,
+        }
+    }
+}
+
+/// host state that `mise bootstrap` checks but does not change
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, JsonSchema)]
+pub struct MacosExpectTomlConfig {
+    /// whether FileVault disk encryption is on, as `fdesetup status` reports it; false for a machine that must boot unattended
+    pub filevault: Option<bool>,
+    /// the user macOS logs in automatically at boot: a user name, true for the user running bootstrap, or false for none; a user also needs /etc/kcpassword, which macOS writes when the password is entered in System Settings
+    pub auto_login: Option<MacosAutoLogin>,
+    /// whether the screen locks when the display sleeps or the screen saver starts, as `sysadminctl -screenLock status` reports it for the user running bootstrap (pull mode's `--user` account under `mise bootstrap pull`)
+    pub screen_lock: Option<bool>,
+}
+
+impl MacosExpectTomlConfig {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Takes each check `new` declares, keeping the rest.
+    pub fn apply(&mut self, new: Self) {
+        if new.filevault.is_some() {
+            self.filevault = new.filevault;
+        }
+        if new.auto_login.is_some() {
+            self.auto_login = new.auto_login;
+        }
+        if new.screen_lock.is_some() {
+            self.screen_lock = new.screen_lock;
+        }
+    }
+
+    /// Fills each check this config leaves unset from `lower`.
+    pub fn fill(&mut self, lower: Self) {
+        self.filevault = self.filevault.or(lower.filevault);
+        if self.auto_login.is_none() {
+            self.auto_login = lower.auto_login;
+        }
+        self.screen_lock = self.screen_lock.or(lower.screen_lock);
+    }
+}
+
+/// a user name, or true for the user running bootstrap, or false for no automatic login
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum MacosAutoLogin {
+    Enabled(bool),
+    User(#[schemars(regex(pattern = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"))] String),
+}
+
+/// `[bootstrap.settings.macos.login_items]` as written, so the move can tell an omitted `apps`
+/// from an explicitly empty one.
+#[derive(Debug, Default, Clone, Deserialize)]
+pub struct MacosLoginItemsSettings {
+    #[serde(default)]
+    pub apps: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclusive: Option<bool>,
+}
+
+/// What [`BootstrapTomlConfig::move_macos_settings`] found.
+#[derive(Debug, Default)]
+pub struct MacosSettingsMove {
+    /// Preferences were set in the deprecated `[bootstrap.macos]` tables.
+    pub legacy: bool,
+    /// Keys under `[bootstrap.settings.macos]` that mean nothing, as dotted paths.
+    pub unknown: Vec<String>,
+    /// `[bootstrap.settings.macos]` could not be read; the config must be rejected.
+    pub error: Option<String>,
+}
+
+impl BootstrapTomlConfig {
+    /// Moves `[bootstrap.settings.macos]` into the preference tables of `[bootstrap.macos]`, where
+    /// the rest of mise reads them. A key set in both places takes the new spelling's value.
+    pub fn move_macos_settings(&mut self) -> MacosSettingsMove {
+        let macos = &mut self.macos;
+        let mut outcome = MacosSettingsMove {
+            legacy: !(macos.dock.is_empty()
+                && macos.finder.is_empty()
+                && macos.keyboard.is_empty()
+                && macos.trackpad.is_empty()
+                && macos.defaults.is_empty()
+                && macos.defaults_entries.is_empty()
+                && macos.login_items.is_none()),
+            ..Default::default()
+        };
+        // `Macos` and `MACOS` name the same section as `macos`, as they would for a plugin, so
+        // none of them may be left behind to be dispatched as a settings plugin. Each is applied
+        // in turn, the exact `macos` last, so a later one replaces a whole preference value
+        // rather than merging into it.
+        let mut names: Vec<String> = self
+            .settings
+            .keys()
+            .filter(|name| plugin_identity(name) == "macos")
+            .cloned()
+            .collect();
+        names.sort_by_key(|name| name == "macos");
+        let tables: Vec<toml::Table> = names
+            .iter()
+            .map(|name| self.settings.shift_remove(name).unwrap_or_default())
+            .collect();
+        for table in tables {
+            let parsed: Result<MacosSettingsTomlConfig, _> =
+                serde_ignored::deserialize(toml::Value::Table(table), |path| {
+                    outcome.unknown.push(path.to_string())
+                });
+            match parsed {
+                Ok(new) => macos.apply_settings(new),
+                Err(err) => {
+                    outcome.error = Some(err.to_string());
+                    return outcome;
+                }
+            }
+        }
+        outcome
+    }
+}
+
+/// The identity of a plugin name: `foo_bar`, `foo-bar` and `FooBar` are the same plugin, which
+/// mise installs under the kebab-case name.
+pub fn plugin_identity(name: &str) -> String {
+    heck::ToKebabCase::to_kebab_case(name)
+}
+
+impl BootstrapMacosTomlConfig {
+    /// Applies one `[bootstrap.settings.macos]` section over these preferences.
+    fn apply_settings(&mut self, new: MacosSettingsTomlConfig) {
+        self.dock.extend(new.dock);
+        self.finder.extend(new.finder);
+        self.keyboard.extend(new.keyboard);
+        self.trackpad.extend(new.trackpad);
+        for (domain, value) in new.defaults {
+            // `-g` and `NSGlobalDomain` are one domain, read in order with the later value
+            // winning, so a key the new spelling sets must not survive under another alias.
+            if let toml::Value::Table(keys) = &value {
+                for (other, old) in self.defaults.iter_mut() {
+                    if *other != domain
+                        && defaults_domain_identity(other) == defaults_domain_identity(&domain)
+                        && let toml::Value::Table(old) = old
+                    {
+                        old.retain(|key, _| !keys.contains_key(key));
+                    }
+                }
+            }
+            match (self.defaults.get_mut(&domain), value) {
+                (Some(toml::Value::Table(old)), toml::Value::Table(new)) => old.extend(new),
+                (_, value) => {
+                    self.defaults.insert(domain, value);
+                }
+            }
+        }
+        self.defaults_entries.extend(new.defaults_entries);
+        self.power.extend(new.power);
+        self.expect.apply(new.expect);
+        if new.spotlight.indexing.is_some() {
+            self.spotlight.indexing = new.spotlight.indexing;
+        }
+        // Merge field by field, so `exclusive = true` alone in the new spelling keeps the apps
+        // the old spelling declares, while an explicit `apps = []` clears them.
+        if let Some(new) = new.login_items {
+            let merged = self.login_items.get_or_insert_with(Default::default);
+            if let Some(apps) = new.apps {
+                merged.apps = apps;
+            }
+            if new.exclusive.is_some() {
+                merged.exclusive = new.exclusive;
+            }
+        }
+    }
+}
+
+/// The domain `defaults` reads for `domain`: `-g` and `-globalDomain` name `NSGlobalDomain`.
+fn defaults_domain_identity(domain: &str) -> &str {
+    match domain {
+        "-g" | "-globalDomain" => "NSGlobalDomain",
+        domain => domain,
+    }
 }
 
 fn plugin_urls(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -175,33 +508,54 @@ pub struct BootstrapUserTomlConfig {
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct BootstrapMacosTomlConfig {
+    /// install the Xcode Command Line Tools (git, clang) with softwareupdate when they are missing, before system packages; works without a GUI, unlike `xcode-select --install`
+    #[serde(default)]
+    pub command_line_tools: Option<bool>,
     // The curated tables compile into `[bootstrap.macos.defaults]`. They and `defaults` stay raw
     // TOML so shapes from newer mise versions parse fine on older ones, and a malformed domain
     // warns instead of failing the whole config.
     #[serde(default)]
-    #[schemars(schema_with = "refs::bootstrap_macos_dock")]
+    #[schemars(schema_with = "refs::bootstrap_macos_dock", extend("deprecated" = true))]
     pub dock: IndexMap<String, toml::Value>,
     #[serde(default)]
-    #[schemars(schema_with = "refs::bootstrap_macos_finder")]
+    #[schemars(schema_with = "refs::bootstrap_macos_finder", extend("deprecated" = true))]
     pub finder: IndexMap<String, toml::Value>,
     #[serde(default)]
-    #[schemars(schema_with = "refs::bootstrap_macos_keyboard")]
+    #[schemars(schema_with = "refs::bootstrap_macos_keyboard", extend("deprecated" = true))]
     pub keyboard: IndexMap<String, toml::Value>,
     #[serde(default)]
-    #[schemars(schema_with = "refs::bootstrap_macos_trackpad")]
+    #[schemars(schema_with = "refs::bootstrap_macos_trackpad", extend("deprecated" = true))]
     pub trackpad: IndexMap<String, toml::Value>,
     #[serde(default)]
-    #[schemars(schema_with = "refs::bootstrap_macos_defaults")]
+    #[schemars(schema_with = "refs::bootstrap_macos_defaults", extend("deprecated" = true))]
     pub defaults: IndexMap<String, toml::Value>,
-    /// Explicit macOS preferences with a selectable host scope
+    /// deprecated: use [[bootstrap.settings.macos.defaults_entries]]
     #[serde(default)]
+    #[schemars(extend("deprecated" = true))]
     pub defaults_entries: Vec<BootstrapMacosDefaultsEntry>,
+    /// macOS Application Firewall settings and per-application rules managed with `mise bootstrap firewall`
+    #[serde(default)]
+    pub firewall: Option<firewall::MacosFirewallTomlConfig>,
     /// macOS launchd bootstrap config
     #[serde(default)]
     pub launchd: BootstrapMacosLaunchdTomlConfig,
-    /// applications to open at login (System Settings > General > Login Items & Extensions)
+    /// deprecated: use [bootstrap.settings.macos.login_items]
     #[serde(default)]
+    #[schemars(extend("deprecated" = true))]
     pub login_items: Option<login_items::LoginItemsTomlConfig>,
+    // Only `[bootstrap.settings.macos.power]` and `.expect` set these: they are new, so they have
+    // no spelling under `[bootstrap.macos]`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub power: IndexMap<String, MacosPowerValue>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub expect: MacosExpectTomlConfig,
+    // Only `[bootstrap.settings.macos.spotlight]` sets this: it is new, so it has no spelling
+    // under `[bootstrap.macos]`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub spotlight: MacosSpotlightTomlConfig,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -214,6 +568,9 @@ pub struct BootstrapMacosDefaultsEntry {
     /// any writes the preference for every host; current writes it for this machine only, like defaults -currentHost
     #[serde(default)]
     pub host: HostScope,
+    /// user writes the preference of the user running bootstrap; system writes the machine-wide preference in /Library/Preferences that every user reads, with sudo
+    #[serde(default)]
+    pub scope: DefaultsScope,
     /// Dictionary keys below the preference key; omitted to replace the whole value
     #[serde(default)]
     #[schemars(length(min = 1))]
@@ -243,6 +600,11 @@ pub struct BootstrapMacosLaunchdTomlConfig {
     #[serde(default)]
     #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9._-]+$"}))]
     pub agents: IndexMap<String, Templated<LaunchdTomlConfig>>,
+    /// macOS system LaunchDaemons to write and load with `mise bootstrap macos launchd-daemons apply`
+    // Keyed like agents; the label is `dev.mise.<name>` too.
+    #[serde(default)]
+    #[schemars(extend("propertyNames" = {"pattern": "^[A-Za-z0-9._-]+$"}))]
+    pub daemons: IndexMap<String, Templated<LaunchdDaemonTomlConfig>>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
@@ -372,5 +734,185 @@ mod tests {
             &["echo win".into(), "echo own".into()]
         );
         assert_eq!(value["run"].as_array().unwrap()[0], toml::Value::Integer(1));
+    }
+}
+
+#[cfg(test)]
+mod macos_settings_tests {
+    use super::*;
+
+    fn bootstrap(toml: &str) -> BootstrapTomlConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn spotlight_is_read_from_the_new_spelling() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            indexing = false
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, Some(false));
+    }
+
+    #[test]
+    fn an_empty_spotlight_table_leaves_indexing_undeclared() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.spotlight]
+            [settings.macos.dock]
+            autohide = true
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.unknown.is_empty(), "{:?}", moved.unknown);
+        assert_eq!(config.macos.spotlight.indexing, None);
+        assert!(!config.macos.dock.is_empty());
+    }
+
+    #[test]
+    fn new_spelling_moves_into_the_preference_tables() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.dock]
+            autohide = true
+            [settings.macos.defaults."com.apple.screencapture"]
+            type = "png"
+            [settings.other]
+            key = 1
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(!moved.legacy);
+        assert!(moved.unknown.is_empty());
+        assert_eq!(config.macos.dock["autohide"], toml::Value::Boolean(true));
+        assert_eq!(
+            config.macos.defaults["com.apple.screencapture"]["type"],
+            toml::Value::String("png".into())
+        );
+        assert!(!config.settings.contains_key("macos"));
+        assert!(config.settings.contains_key("other"));
+    }
+
+    #[test]
+    fn every_spelling_of_macos_is_the_macos_section() {
+        let mut config = bootstrap(
+            r#"
+            [settings.Macos.dock]
+            autohide = true
+            tilesize = 48
+            [settings.MACOS.finder]
+            show_all_files = true
+            [settings.macos.dock]
+            tilesize = 64
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.error.is_none());
+        assert!(config.settings.is_empty());
+        assert_eq!(config.macos.dock["autohide"], toml::Value::Boolean(true));
+        assert_eq!(config.macos.dock["tilesize"], toml::Value::Integer(64));
+        assert_eq!(
+            config.macos.finder["show_all_files"],
+            toml::Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn a_later_spelling_replaces_a_whole_preference_value() {
+        let mut config = bootstrap(
+            r#"
+            [settings.macos.defaults."com.example"]
+            options = { enabled = false }
+            [settings.Macos.defaults."com.example"]
+            options = { enabled = true, mode = "old" }
+            other = 1
+            "#,
+        );
+        assert!(config.move_macos_settings().error.is_none());
+        let domain = &config.macos.defaults["com.example"];
+        assert_eq!(
+            domain["options"],
+            toml::Value::Table(toml::from_str("enabled = false").unwrap())
+        );
+        assert_eq!(domain["other"], toml::Value::Integer(1));
+    }
+
+    #[test]
+    fn new_spelling_wins_over_every_alias_of_a_domain() {
+        let mut config = bootstrap(
+            r#"
+            [macos.defaults.-g]
+            SomeKey = false
+            Other = 1
+            [macos.defaults.NSGlobalDomain]
+            SomeKey = false
+            [settings.macos.defaults.-g]
+            SomeKey = true
+            "#,
+        );
+        config.move_macos_settings();
+        let defaults = &config.macos.defaults;
+        assert_eq!(defaults["-g"]["SomeKey"], toml::Value::Boolean(true));
+        assert_eq!(defaults["-g"]["Other"], toml::Value::Integer(1));
+        assert!(defaults["NSGlobalDomain"].get("SomeKey").is_none());
+    }
+
+    #[test]
+    fn new_spelling_wins_over_the_deprecated_one() {
+        let mut config = bootstrap(
+            r#"
+            [macos.dock]
+            autohide = false
+            tilesize = 48
+            [macos.defaults."com.apple.screencapture"]
+            type = "jpg"
+            disable-shadow = true
+            [settings.macos.dock]
+            autohide = true
+            [settings.macos.defaults."com.apple.screencapture"]
+            type = "png"
+            [settings.macos.typo]
+            x = 1
+            "#,
+        );
+        let moved = config.move_macos_settings();
+        assert!(moved.legacy);
+        assert_eq!(moved.unknown, vec!["typo".to_string()]);
+        assert_eq!(config.macos.dock["autohide"], toml::Value::Boolean(true));
+        assert_eq!(config.macos.dock["tilesize"], toml::Value::Integer(48));
+        let shots = &config.macos.defaults["com.apple.screencapture"];
+        assert_eq!(shots["type"], toml::Value::String("png".into()));
+        assert_eq!(shots["disable-shadow"], toml::Value::Boolean(true));
+    }
+
+    #[test]
+    fn login_items_merge_field_by_field() {
+        let mut config = bootstrap(
+            r#"
+            [macos.login_items]
+            apps = ["/Applications/Rectangle.app"]
+            [settings.macos.login_items]
+            exclusive = true
+            "#,
+        );
+        config.move_macos_settings();
+        let items = config.macos.login_items.unwrap();
+        assert_eq!(items.apps, vec!["/Applications/Rectangle.app".to_string()]);
+        assert_eq!(items.exclusive, Some(true));
+
+        let mut config = bootstrap(
+            r#"
+            [macos.login_items]
+            apps = ["/Applications/Rectangle.app"]
+            [settings.macos.login_items]
+            apps = []
+            "#,
+        );
+        config.move_macos_settings();
+        assert!(config.macos.login_items.unwrap().apps.is_empty());
     }
 }

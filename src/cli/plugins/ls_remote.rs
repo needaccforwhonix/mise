@@ -22,7 +22,7 @@ impl PluginsLsRemote {
     pub(super) async fn run(self, config: &Config) -> Result<()> {
         let installed_plugins = install_state::list_plugins();
 
-        let shorthands = config.shorthands.iter().sorted().collect_vec();
+        let shorthands = config.shorthands().iter().sorted().collect_vec();
         let max_plugin_len = shorthands
             .iter()
             .map(|(plugin, _)| measure_text_width(plugin))
@@ -55,6 +55,5 @@ const LONG_ABOUT: &str = r#"List registry tools that have an asdf or vfox plugin
 
 Each line is a registry shorthand that lists an asdf or vfox plugin among its
 backends; mise may still install the tool through another backend first. `*`
-marks plugins you have installed. Entries from the `shorthands_file` setting
-are listed too. Use `mise registry` to list every registry tool and its
-backends in order."#;
+marks plugins you have installed. Use `mise registry` to list every registry
+tool and its backends in order."#;

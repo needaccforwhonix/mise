@@ -41,6 +41,8 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 
   Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 - **`--affected-json`** — Print the affected projects and tasks as JSON without running tasks
+
+  Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
 - **`--affected-uncommitted`** — Count staged and unstaged changes to tracked files
 
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNCOMMITTED`.
@@ -49,13 +51,24 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Combines with the other source flags. Alone, ignores committed changes. Needs the head revision to be the current checkout. Also set by `MISE_AFFECTED_UNTRACKED`.
 - **`--at <REV>`** — Run the tasks at another git revision, in a temporary worktree
 
-  Checks REV out into a detached `git worktree` under mise's temporary directory, with its submodules, and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+  Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+
+  REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
   The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
 - **`--at-setup <CMD>`** — Run this shell command in the `--at` worktree before the tasks
 
   It runs in the worktree's copy of the directory mise was started from (not a task's `dir`), outside mise's environment, with `MISE_RUN_AT_SOURCE` set to the repository the worktree came from. `--timeout` does not limit it, only the tasks after it.
 - **`--all`** — Open the task picker with tasks from every project in the monorepo
+- **`--global`** — Open the task picker with only the global tasks
+
+  Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+- **`--no-global`** — Open the task picker without the global tasks
+
+  Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
+- **`--multi`** — Open the task picker as a checklist and run every task you check
+
+  Space checks a task, `/` filters, and Enter runs the checked tasks as if they were named with `:::`. Needs an interactive terminal. Combine with `--all` to list the tasks from every project in the monorepo.
 - **`-c --continue-on-error`** — Continue running tasks even if one fails
 - **`-C --cd <DIR>`** — Change to this directory before running the tasks
 - **`-f --force`** — Run the tasks even if their outputs are up to date
@@ -109,6 +122,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
   Per-host filtering does not work: Linux and macOS exit with an error, and Windows runs the task without network restrictions. See <https://mise.jdx.dev/sandboxing.html#access-to-particular-hosts>
 - **`--allow-read <PATH>`** — Allow reads from a specific path (implies `--deny-read` for everything else)
 - **`--allow-write <PATH>`** — Allow writes to a specific path (implies `--deny-write` for everything else)
+- **`--allow-unix <PATH>`** — Allow connections to the Unix socket at a specific path, or to every socket under it if PATH is a directory (implies `--deny-unix` for every other socket). Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only.
 - **`--deny-all`** — Block reads, writes, network, and env vars
 - **`--deny-env`** — Block env var inheritance except PATH, HOME, USER, SHELL, TERM, COLORTERM, and LANG
 
@@ -116,6 +130,7 @@ To create a script task, run `mise tasks add --file hello -- echo hello`, then `
 - **`--deny-net`** — Block all network access
 - **`--deny-read`** — Block filesystem reads (system libraries and tool directories stay readable)
 - **`--deny-write`** — Block filesystem writes except temporary and device paths (/tmp, /dev)
+- **`--deny-unix`** — Block connections to Unix sockets outside the sandbox (Linux 7.1 or later only)
 - **`--fresh-env`** — Bypass the environment cache and recompute the environment
 - **`--no-cache`** — Do not use the cache for remote tasks
 

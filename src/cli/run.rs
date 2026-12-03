@@ -22,7 +22,7 @@ use crate::task::has_any_usage_spec;
 use crate::task::run_report::{RunReport, RunReportWriter, TaskReportStatus};
 use crate::task::task_executor::TaskRunContext;
 use crate::task::task_helpers::task_needs_permit;
-use crate::task::task_list::{get_task_lists, resolve_depends};
+use crate::task::task_list::{GlobalTasks, Picker, get_task_lists, resolve_depends};
 use crate::task::task_output::TaskOutput;
 use crate::task::task_output_handler::{OutputHandler, SummaryOutcome};
 use crate::task::task_scheduler::RunLoopHooks;
@@ -162,6 +162,9 @@ pub(crate) struct Run {
     pub affected_head: Option<String>,
 
     /// Print the affected projects and tasks as JSON without running tasks
+    ///
+    /// Each task lists its `dependencies`: the tasks it also runs through
+    /// `depends` and `depends_post`, transitively, with their projects.
     #[usage(long, requires = "affected", conflicts = "affected_explain")]
     pub affected_json: bool,
 
@@ -183,11 +186,17 @@ pub(crate) struct Run {
 
     /// Run the tasks at another git revision, in a temporary worktree
     ///
-    /// Checks REV out into a detached `git worktree` under mise's temporary
-    /// directory, with its submodules, and runs the tasks there with that
-    /// revision's own config and tasks. The worktree is removed afterwards,
-    /// also when a task fails or is interrupted. Ignored files such as build
-    /// caches are not there; use `--at-setup` to prepare them.
+    /// Checks REV out into a detached `git worktree` under mise's state
+    /// directory and runs the tasks there with that revision's own config and
+    /// tasks. The worktree is removed afterwards, also when a task fails or is
+    /// interrupted. Ignored files such as build caches are not there; use
+    /// `--at-setup` to prepare them.
+    ///
+    /// REV's submodules are initialized only when the directory mise runs
+    /// from, or one above it in the repository, is trusted in the main
+    /// checkout, or a config REV has there is, such as a `conf.d` folder,
+    /// since their URLs are REV's to choose. In paranoid mode they are not
+    /// initialized, not even for config trusted by `trusted_config_paths`.
     ///
     /// The config at REV is trusted only if the repository's main checkout
     /// is; it is never trusted on its own, by a prompt, or by `--yes`.
@@ -206,6 +215,29 @@ pub(crate) struct Run {
     /// Open the task picker with tasks from every project in the monorepo
     #[usage(long, conflicts = ["task", "affected"])]
     pub all: bool,
+
+    /// Open the task picker with only the global tasks
+    ///
+    /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
+    /// and the global task directory, `~/.config/mise/tasks`.
+    #[usage(long, conflicts = ["task", "affected", "tag", "no_global"])]
+    pub global: bool,
+
+    /// Open the task picker without the global tasks
+    ///
+    /// Global tasks come from the global config, such as `~/.config/mise/config.toml`,
+    /// and the global task directory, `~/.config/mise/tasks`.
+    /// Combine with `--all` or `--multi` to filter those pickers too.
+    #[usage(long, conflicts = ["task", "affected", "tag", "global"])]
+    pub no_global: bool,
+
+    /// Open the task picker as a checklist and run every task you check
+    ///
+    /// Space checks a task, `/` filters, and Enter runs the checked tasks as
+    /// if they were named with `:::`. Needs an interactive terminal. Combine
+    /// with `--all` to list the tasks from every project in the monorepo.
+    #[usage(long, conflicts = ["task", "affected", "tag"])]
+    pub multi: bool,
 
     /// Continue running tasks even if one fails
     #[usage(long, short = 'c')]
@@ -330,6 +362,11 @@ pub(crate) struct Run {
     #[usage(long, value_name = "PATH")]
     pub allow_write: Vec<std::path::PathBuf>,
 
+    /// Allow connections to the Unix socket at a specific path, or to every socket under it if PATH is a directory (implies
+    /// `--deny-unix` for every other socket). Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only.
+    #[usage(long, value_name = "PATH")]
+    pub allow_unix: Vec<std::path::PathBuf>,
+
     /// Block reads, writes, network, and env vars
     #[usage(long)]
     pub deny_all: bool,
@@ -354,6 +391,11 @@ pub(crate) struct Run {
     /// Block filesystem writes except temporary and device paths (/tmp, /dev)
     #[usage(long)]
     pub deny_write: bool,
+
+    /// Block connections to Unix sockets outside the sandbox (Linux 7.1 or
+    /// later only)
+    #[usage(long)]
+    pub deny_unix: bool,
 
     /// Bypass the environment cache and recompute the environment
     #[usage(long)]
@@ -584,13 +626,110 @@ async fn retain_tagged(
     Ok(())
 }
 
+/// Maps each changed file that a config `include`s to the projects that own the including
+/// config files. A file included only by configs outside every project maps to nothing.
+async fn included_config_projects(
+    config: &Arc<Config>,
+    workspace_root: &std::path::Path,
+    graph: &crate::task::workspace::WorkspaceProjectGraph,
+    changed: &BTreeSet<PathBuf>,
+) -> Result<BTreeMap<PathBuf, BTreeSet<crate::task::workspace::ProjectId>>> {
+    let (includes, complete) = config.monorepo_config_includes().await?;
+    if includes.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let canonical_root = crate::file::desymlink_path(workspace_root);
+    // Includers spell the same file differently (`../../toolsets/go.toml`), so
+    // merge them under its resolved path.
+    let mut includers_by_file = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    for (included, includers) in includes {
+        includers_by_file
+            .entry(crate::file::desymlink_path(&included))
+            .or_default()
+            .extend(includers);
+    }
+    let mut projects = BTreeMap::new();
+    for path in changed {
+        let Some(includers) =
+            includers_by_file.get(&crate::file::desymlink_path(&workspace_root.join(path)))
+        else {
+            continue;
+        };
+        // A config applies where it was reached (a symlinked config belongs to every project
+        // that links it) and where it resolves. A config outside every project, such as the
+        // workspace root's, is inherited by projects it does not name, so a file it includes
+        // keeps selecting every project.
+        let mut owners = BTreeSet::new();
+        let mut inherited = false;
+        for includer in includers {
+            let mut owned = false;
+            for (candidate, root) in [
+                (includer.clone(), workspace_root),
+                (
+                    crate::file::desymlink_path(includer),
+                    canonical_root.as_path(),
+                ),
+            ] {
+                let Ok(relative) = candidate.strip_prefix(root) else {
+                    continue;
+                };
+                let mapped = graph.map_paths_to_projects([relative])?;
+                for ids in mapped.projects_by_path.into_values() {
+                    owned = true;
+                    owners.extend(ids);
+                }
+                // Projects nested below the config's directory inherit it too.
+                let dir = config_scope_dir(root, relative);
+                // A config at the workspace root (an empty directory) applies to every project.
+                owners.extend(
+                    graph
+                        .projects()
+                        .filter(|project| project.root.starts_with(&dir))
+                        .map(|project| project.id.clone()),
+                );
+            }
+            inherited |= !owned;
+        }
+        // An unowned file stays unowned, so it keeps selecting every project. A file
+        // inside a project already selects that project, and still selects the others
+        // that include it.
+        // The same holds when some includers could not be scanned.
+        if (inherited || !complete)
+            && !graph
+                .map_paths_to_projects([path])?
+                .projects_by_path
+                .contains_key(path)
+        {
+            continue;
+        }
+        // A config that no project owns is inherited by every project, so a file it includes
+        // selects every project even when the file lies inside one.
+        if inherited {
+            owners.extend(graph.projects().map(|project| project.id.clone()));
+        }
+        if !owners.is_empty() {
+            projects.insert(path.clone(), owners);
+        }
+    }
+    Ok(projects)
+}
+
+/// The project directory a config at `relative` belongs to, by mise's own config-root rules.
+fn config_scope_dir(root: &std::path::Path, relative: &std::path::Path) -> PathBuf {
+    let project = crate::config::config_file::config_root::spelled_project(&root.join(relative));
+    project
+        .strip_prefix(root)
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default()
+}
+
 async fn get_affected_task_list(
     config: &Arc<Config>,
     args: &[String],
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
     explain: bool,
-    json: bool,
+    json: Option<&[String]>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
     let Some(workspace_root) = config.monorepo_root() else {
@@ -600,6 +739,11 @@ async fn get_affected_task_list(
     let graph = config.workspace_project_graph()?;
     let changes = revisions.changed_paths(&workspace_root)?;
     let global_inputs = config.monorepo_global_task_inputs().await?;
+    let ignore = crate::task::workspace::AffectedIgnore::new(
+        &workspace_root,
+        &config.monorepo_affected_ignore(),
+        &global_inputs,
+    );
     let git = crate::git::Git::new(&workspace_root);
     let cargo = crate::task::workspace::cargo::CargoWorkspaceProvider;
     let go = crate::task::workspace::go::GoWorkspaceProvider;
@@ -610,8 +754,27 @@ async fn get_affected_task_list(
         [&cargo, &go, &gradle, &node, &uv];
     let mut regular_paths = BTreeSet::new();
     let mut lockfile_projects = BTreeMap::<PathBuf, BTreeSet<_>>::new();
+    let mut manifest_projects = BTreeMap::<PathBuf, BTreeSet<_>>::new();
 
     for path in changes.paths.iter().cloned() {
+        if ignore.ignores(&path) {
+            continue;
+        }
+        if let Some(projects) = graph.affected_projects_for_root_manifest(&providers, &path) {
+            manifest_projects.insert(path.clone(), projects);
+            regular_paths.insert(path);
+            continue;
+        }
+        if let Some(projects) =
+            crate::task::workspace::node::shared_lockfile_projects(&path, &graph)
+        {
+            lockfile_projects
+                .entry(path.clone())
+                .or_default()
+                .extend(projects);
+            regular_paths.insert(path);
+            continue;
+        }
         let Some(lockfile_candidates) =
             graph.affected_projects_for_lockfile(&providers, &path, None, None)?
         else {
@@ -621,6 +784,10 @@ async fn get_affected_task_list(
         if lockfile_candidates.is_empty() {
             regular_paths.insert(path);
             continue;
+        }
+        // An explicit global input still selects every project.
+        if graph.is_global_input(&workspace_root, &path, &global_inputs) {
+            regular_paths.insert(path.clone());
         }
         for (before, after) in changes.file_versions(&git, &path)? {
             if let Some(projects) = graph.affected_projects_for_lockfile(
@@ -637,11 +804,22 @@ async fn get_affected_task_list(
         }
     }
 
+    // Ignored files select nothing, including through the configs that include them.
+    let included_changes = changes
+        .paths
+        .iter()
+        .filter(|path| !ignore.ignores(path))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let included_config_projects =
+        included_config_projects(config, &workspace_root, &graph, &included_changes).await?;
     let affected = graph.affected_projects_for_changes(
         &workspace_root,
         regular_paths,
         &global_inputs,
         &lockfile_projects,
+        &manifest_projects,
+        &included_config_projects,
     )?;
     let affected_roots = affected
         .projects()
@@ -651,7 +829,7 @@ async fn get_affected_task_list(
         .collect::<BTreeSet<_>>();
 
     let args = affected_task_args(args);
-    let mut tasks = get_task_lists(config, &args, true, only, false).await?;
+    let mut tasks = get_task_lists(config, &args, true, only, None).await?;
     // Restrict only the task-pattern matches. `Run::run` calls `resolve_depends`
     // after this returns, so prerequisites from unaffected projects remain intact.
     tasks.retain(|task| {
@@ -664,8 +842,20 @@ async fn get_affected_task_list(
     });
     // Unlike a plain run, finding no task here is not an error: nothing affected may have one.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
-    if json {
-        display_affected_json(&revisions, &workspace_root, &graph, &affected, &tasks)?;
+    if let Some(args_last) = json {
+        display_affected_json(
+            config,
+            &revisions,
+            &workspace_root,
+            &graph,
+            &affected,
+            &tasks,
+            DependencyInspection {
+                skip_deps: only,
+                args_last,
+            },
+        )
+        .await?;
     } else if explain {
         display_affected_explanation(&revisions, &workspace_root, &graph, &affected, &tasks)?;
     }
@@ -680,13 +870,13 @@ async fn get_source_affected_task_list(
     only: bool,
     revisions: crate::task::workspace::git::WorkspaceGitRevisions,
     explain: bool,
-    json: bool,
+    json: Option<&[String]>,
     tags: TagSelection<'_>,
 ) -> Result<Vec<Task>> {
     use crate::task::task_affected::affected_task_reasons;
 
     let mut repos = crate::task::task_affected::AffectedRepos::new(&revisions, config)?;
-    let mut tasks = get_task_lists(config, args, true, only, false).await?;
+    let mut tasks = get_task_lists(config, args, true, only, None).await?;
     // As in a monorepo, finding no tagged task is not an error.
     keep_tagged(config, &mut tasks, tags.tags, tags.no_cache).await?;
     // As in a monorepo, only the pattern matches are filtered: `Run::run` resolves their
@@ -705,14 +895,27 @@ async fn get_source_affected_task_list(
             selected.push((task, reasons));
         }
     }
-    if json {
-        let mut tasks = selected
-            .iter()
-            .map(|(task, reasons)| AffectedSourceTaskOutput {
+    if let Some(args_last) = json {
+        let inspection = DependencyInspection {
+            skip_deps: only,
+            args_last,
+        };
+        let mut tasks = Vec::with_capacity(selected.len());
+        for (task, reasons) in &selected {
+            let dependencies = affected_task_dependencies(config, task, inspection)
+                .await?
+                .into_iter()
+                .map(|task| AffectedDependencyOutput {
+                    name: task.display_name,
+                    projects: None,
+                })
+                .collect();
+            tasks.push(AffectedSourceTaskOutput {
                 name: &task.display_name,
                 reasons,
-            })
-            .collect::<Vec<_>>();
+                dependencies,
+            });
+        }
         tasks.sort_by(|left, right| left.name.cmp(right.name));
         let output = AffectedSourceSelectionOutput {
             base: &revisions.base,
@@ -737,6 +940,59 @@ struct AffectedSourceSelectionOutput<'a> {
 struct AffectedSourceTaskOutput<'a> {
     name: &'a str,
     reasons: &'a BTreeSet<crate::task::task_affected::AffectedTaskReason>,
+    dependencies: Vec<AffectedDependencyOutput<'a>>,
+}
+
+/// A task that running a selected task also runs, through `depends` or `depends_post`.
+#[derive(Serialize)]
+struct AffectedDependencyOutput<'a> {
+    name: String,
+    /// The projects that own the dependency, in a monorepo. Unlike the selected tasks, these
+    /// may be unaffected projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projects: Option<Vec<&'a crate::task::workspace::ProjectId>>,
+}
+
+/// How `--affected-json` finds the dependencies of a selected task.
+#[derive(Clone, Copy)]
+struct DependencyInspection<'a> {
+    /// `--skip-deps`: the tasks run alone.
+    skip_deps: bool,
+    /// The arguments after `--`, which the run attaches to each selected task.
+    args_last: &'a [String],
+}
+
+/// Every task that `mise run` would also run for `task`, transitively, through `depends` and
+/// `depends_post`, without `task` itself. One entry per task name, sorted by name. With
+/// `--skip-deps`, nothing else runs, so there are none.
+async fn affected_task_dependencies(
+    config: &Arc<Config>,
+    task: &Task,
+    inspection: DependencyInspection<'_>,
+) -> Result<Vec<Task>> {
+    if inspection.skip_deps {
+        return Ok(vec![]);
+    }
+    // The run hands the arguments after `--` to every selected task, and a dependency can be
+    // named from them (`depends = ["build:{{usage.target}}"]`).
+    let mut task = task.clone();
+    if !inspection.args_last.is_empty() {
+        task.args.extend(inspection.args_last.iter().cloned());
+        task.trailing_args = inspection.args_last.to_vec();
+    }
+    let root_name = task.name.clone();
+    let deps = Deps::new_for_inspection(config, vec![task]).await?;
+    // The graph creates the root's node first; every other node is a dependency. A
+    // `depends_post` task has a node per phase, so names repeat, the root's included. Files such
+    // as `hello.sh` and `hello.js` share a display name, so identity is the full name.
+    let dependencies = deps
+        .all_in_creation_order()
+        .into_iter()
+        .skip(1)
+        .filter(|dependency| dependency.name != root_name)
+        .map(|task| ((task.display_name.clone(), task.name.clone()), task.clone()))
+        .collect::<BTreeMap<_, _>>();
+    Ok(dependencies.into_values().collect())
 }
 
 fn display_source_affected_explanation(
@@ -804,15 +1060,36 @@ struct AffectedProjectOutput<'a> {
 struct AffectedTaskOutput<'a> {
     name: &'a str,
     projects: Vec<&'a crate::task::workspace::ProjectId>,
+    dependencies: Vec<AffectedDependencyOutput<'a>>,
 }
 
-fn display_affected_json(
+async fn display_affected_json(
+    config: &Arc<Config>,
     revisions: &crate::task::workspace::git::WorkspaceGitRevisions,
     workspace_root: &std::path::Path,
     graph: &crate::task::workspace::WorkspaceProjectGraph,
     affected: &crate::task::workspace::AffectedProjects,
     tasks: &[Task],
+    inspection: DependencyInspection<'_>,
 ) -> Result<()> {
+    // A dependency can belong to any project, affected or not.
+    let mut all_projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
+    for project in graph.projects() {
+        all_projects_by_root
+            .entry(crate::file::desymlink_path(
+                &workspace_root.join(&project.root),
+            ))
+            .or_default()
+            .push(&project.id);
+    }
+    let projects_of = |task: &Task| {
+        task.config_root
+            .as_deref()
+            .map(crate::file::desymlink_path)
+            .and_then(|root| all_projects_by_root.get(&root))
+            .cloned()
+            .unwrap_or_default()
+    };
     let mut projects_by_root = BTreeMap::<PathBuf, Vec<_>>::new();
     let projects = affected
         .projects()
@@ -831,9 +1108,17 @@ fn display_affected_json(
             }
         })
         .collect();
-    let mut tasks = tasks
-        .iter()
-        .map(|task| AffectedTaskOutput {
+    let mut outputs = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let dependencies = affected_task_dependencies(config, task, inspection)
+            .await?
+            .into_iter()
+            .map(|dependency| AffectedDependencyOutput {
+                projects: Some(projects_of(&dependency)),
+                name: dependency.display_name,
+            })
+            .collect();
+        outputs.push(AffectedTaskOutput {
             name: &task.display_name,
             projects: task
                 .config_root
@@ -842,8 +1127,10 @@ fn display_affected_json(
                 .and_then(|root| projects_by_root.get(&root))
                 .cloned()
                 .unwrap_or_default(),
-        })
-        .collect::<Vec<_>>();
+            dependencies,
+        });
+    }
+    let mut tasks = outputs;
     tasks.sort_by(|left, right| left.name.cmp(right.name));
     let output = AffectedSelectionOutput {
         base: &revisions.base,
@@ -879,11 +1166,17 @@ fn display_affected_explanation(
                 AffectedProjectReason::ChangedPath { path } => {
                     miseprintln!("    changed path: {}", display_affected_path(path));
                 }
+                AffectedProjectReason::WorkspaceManifest { path } => {
+                    miseprintln!("    workspace manifest: {}", display_affected_path(path));
+                }
                 AffectedProjectReason::GlobalPath { path } => {
                     miseprintln!("    workspace-global path: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::Lockfile { path } => {
                     miseprintln!("    lockfile change: {}", display_affected_path(path));
+                }
+                AffectedProjectReason::IncludedConfig { path } => {
+                    miseprintln!("    included config: {}", display_affected_path(path));
                 }
                 AffectedProjectReason::Dependent { dependency } => {
                     miseprintln!("    depends on affected project: {dependency}");
@@ -927,6 +1220,22 @@ fn display_affected_text(text: &str) -> String {
 }
 
 impl Run {
+    /// How the task picker opens, when a flag asks for it instead of a named task
+    fn picker(&self) -> Option<Picker> {
+        let globals = if self.global {
+            GlobalTasks::Only
+        } else if self.no_global {
+            GlobalTasks::Exclude
+        } else {
+            GlobalTasks::Include
+        };
+        (self.all || self.multi || globals != GlobalTasks::Include).then_some(Picker {
+            all: self.all,
+            multi: self.multi,
+            globals,
+        })
+    }
+
     /// The parser leaves `--help` to the task, so `mise run --help` arrives here as a task name.
     /// It prints this command's own help and runs nothing the project defines.
     pub(crate) fn only_prints_help(&self) -> bool {
@@ -1025,7 +1334,7 @@ impl Run {
                 )
                 .collect_vec();
 
-            let mut task_list = get_task_lists(&config, &args, false, false, false).await?;
+            let mut task_list = get_task_lists(&config, &args, false, false, None).await?;
             // Help is for the task `--tag` would run.
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
 
@@ -1037,14 +1346,22 @@ impl Run {
                     // Get usage spec to check if task has defined args/flags
                     let spec = task.parse_usage_spec_for_display(&config).await?;
 
-                    if has_any_usage_spec(&spec) {
-                        // Task has usage spec defined, render help using usage library
-                        miseprintln!("{}", render_usage_help(&spec, &self.args));
+                    // A spec that only turns help off still controls what `-h` means.
+                    let opts_out_of_help =
+                        spec.disable_help == Some(true) || spec.cmd.disable_help_flag;
+                    if has_any_usage_spec(&spec) || opts_out_of_help {
+                        // Whether `-h`/`--help` asks for help is the spec's to say: it may
+                        // disable help, declare a flag of its own named `-h`, or take the word
+                        // as a flag's value. Otherwise the task runs and gets it as an argument.
+                        if asks_for_help(&spec, &task.name, &self.args) {
+                            miseprintln!("{}", render_usage_help(&spec, &self.args));
+                            return Ok(());
+                        }
                     } else {
                         // Task has no usage defined, show basic task info
                         display_task_help(task)?;
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             } else {
                 // No task found, show run command help
@@ -1062,7 +1379,7 @@ impl Run {
         self.tmpdir = tmpdir.path().to_path_buf();
 
         // Build args list - don't include args_last yet, they'll be added after task resolution
-        let args = if self.all {
+        let args = if self.picker().is_some() {
             vec![]
         } else {
             once(task).chain(self.args.clone()).collect_vec()
@@ -1073,17 +1390,9 @@ impl Run {
                 &config,
                 &args,
                 self.skip_deps,
-                crate::task::workspace::git::WorkspaceGitRevisions::resolve(
-                    self.affected_base.as_deref(),
-                    self.affected_head.as_deref(),
-                    crate::task::workspace::git::AffectedSources {
-                        committed: self.affected_committed,
-                        uncommitted: self.affected_uncommitted,
-                        untracked: self.affected_untracked,
-                    },
-                ),
+                self.affected_revisions(),
                 self.affected_explain,
-                self.affected_json,
+                self.affected_json.then_some(self.args_last.as_slice()),
                 TagSelection {
                     tags: &self.tag,
                     no_cache: self.no_cache,
@@ -1091,7 +1400,7 @@ impl Run {
             )
             .await?
         } else {
-            get_task_lists(&config, &args, true, self.skip_deps, self.all).await?
+            get_task_lists(&config, &args, true, self.skip_deps, self.picker()).await?
         };
         if !self.affected {
             retain_tagged(&config, &mut task_list, &self.tag, &args, self.no_cache).await?;
@@ -1143,10 +1452,17 @@ impl Run {
         .await?;
 
         // Re-render sources, outputs, and dependencies with this invocation's
-        // usage arg/flag values before resolving the execution graph.
+        // usage arg/flag values before resolving the execution graph. A task `task.skip`
+        // names does not run, so its values come from the parser the graph uses for it
+        // (see `Deps`), which skips a script the run would refuse: both find the same
+        // dependencies, and those the daemons start for.
         for task in &mut task_list {
             if task.has_usage_runtime_templates() {
-                let usage_values = crate::task::parse_usage_values_from_task(&config, task).await?;
+                let usage_values = if Settings::get().task.skip.contains(&task.name) {
+                    crate::task::parse_usage_values_for_inspection(&config, task).await?
+                } else {
+                    crate::task::parse_usage_values_from_task(&config, task).await?
+                };
                 if !usage_values.is_empty() {
                     task.render_runtime_templates_with_usage(&config, &usage_values)
                         .await?;
@@ -1164,7 +1480,11 @@ impl Run {
                 crate::config::untrusted_task_reached(&config, task_list.clone(), self.skip_deps)
                     .await?
         {
-            return Err(crate::errors::Error::UntrustedConfig(task.config_source.clone()).into());
+            return Err(crate::errors::Error::UntrustedConfig(
+                task.config_source.clone(),
+                crate::errors::Untrusted::NotTrusted,
+            )
+            .into());
         }
         time!("run get_task_lists");
 
@@ -1317,30 +1637,6 @@ impl Run {
             }
         }
 
-        // Start the daemons these tasks require and wait for pitchfork to
-        // report them ready, before any task body runs. Daemons are a
-        // dependency of the task, so `--skip-deps` skips them too; that is also
-        // what stops a task-backed daemon from starting itself. A dry run still
-        // validates the names.
-        //
-        // This covers the tasks the run resolves up front. A subtask reached
-        // through a `run = [{ task = ... }]` entry is resolved later, inside a
-        // spawned task, and its daemons are not started; see the note in
-        // docs/daemons.md.
-        if !self.skip_deps {
-            otel::TaskRunTelemetry::phase(
-                telemetry.as_ref(),
-                "start daemons",
-                crate::daemons::tasks::start(
-                    &config,
-                    &resolved_tasks,
-                    self.dry_run,
-                    !self.skip_tools,
-                ),
-            )
-            .await?;
-        }
-
         // Hand telemetry to the run before the timeout wrapper so traces are
         // finalized even when the run is cancelled by --timeout:
         // TaskRunTelemetry finishes on drop.
@@ -1364,7 +1660,6 @@ impl Run {
         let telemetry = self.telemetry.clone();
         let run_report = self.run_report.clone();
         let task_history = self.task_history.clone();
-        let history_config = config.clone();
         let result = if let Some(timeout) = timeout {
             let run = self.parallelize_tasks(config, execution_tasks, previewed_tools);
             tokio::pin!(run);
@@ -1382,9 +1677,9 @@ impl Run {
                     }
                     // History is marked cancelled first too, in memory; the arguments are
                     // redacted with every secret registered so far.
-                    let cancelled = task_history.as_ref().map(|history| {
-                        history.take_cancelled(|arg| history_arg(&history_config, arg))
-                    });
+                    let cancelled = task_history
+                        .as_ref()
+                        .map(|history| history.take_cancelled(history_arg));
                     RUN_TIMED_OUT.store(true, Ordering::SeqCst);
                     crate::cmd::CmdLineRunner::terminate_all().await;
                     if let (Some(history), Some(runs)) = (task_history, cancelled) {
@@ -1421,6 +1716,36 @@ impl Run {
 
         // Step 1: Prepare tasks (resolve dependencies, fetch, validate)
         let tasks = self.prepare_tasks(&config, tasks).await?;
+        // Start the daemons these tasks require and wait for pitchfork to
+        // report them ready, before any task body runs. Daemons are a
+        // dependency of the task, so `--skip-deps` skips them too; that is also
+        // what stops a task-backed daemon from starting itself. A dry run still
+        // validates the names.
+        //
+        // The tasks come from the graph the run schedules, which renders each
+        // task's `{{usage.*}}` dependencies at every depth, so a prerequisite
+        // named that way gets its daemons too. The graph is built after tools
+        // are installed and `[deps]` run, so usage that reads their output
+        // still resolves. A subtask reached through a `run = [{ task = ... }]`
+        // entry is resolved later, inside a spawned task, and its daemons are
+        // not started; see the note in docs/daemons.md.
+        if !self.skip_deps {
+            let scheduled: Vec<Task> = tasks.all_in_creation_order().into_iter().cloned().collect();
+            otel::TaskRunTelemetry::phase(
+                self.telemetry.as_ref(),
+                "start daemons",
+                crate::daemons::tasks::start(
+                    &config,
+                    &scheduled,
+                    self.dry_run,
+                    !self.skip_tools,
+                    self.silent
+                        || self.quiet
+                        || self.output.is_some_and(|o| o.is_quiet() || o.is_silent()),
+                ),
+            )
+            .await?;
+        }
         if let Some(report) = &self.run_report {
             for task in tasks.all_in_creation_order() {
                 report.schedule(task);
@@ -1816,7 +2141,7 @@ impl Run {
             // this one answer, so they never disagree about a run.
             let stopped = cancelled || (ctrlc::is_cancelled() && !panicked);
             if let (Some(history), Some(id)) = (&this.task_history, history_run) {
-                finish_task_run(history, &ctx.config, &task, id, &result, panicked, stopped).await;
+                finish_task_run(history, &task, id, &result, panicked, stopped).await;
             }
             if let (Some(report), Some(id)) = (&this.run_report, report_id) {
                 let (status, exit_code) = report_status(&result, panicked, stopped);
@@ -2020,6 +2345,19 @@ impl Run {
         Ok(())
     }
 
+    /// The Git revisions `--affected` compares.
+    fn affected_revisions(&self) -> crate::task::workspace::git::WorkspaceGitRevisions {
+        crate::task::workspace::git::WorkspaceGitRevisions::resolve(
+            self.affected_base.as_deref(),
+            self.affected_head.as_deref(),
+            crate::task::workspace::git::AffectedSources {
+                committed: self.affected_committed,
+                uncommitted: self.affected_uncommitted,
+                untracked: self.affected_untracked,
+            },
+        )
+    }
+
     /// Create TaskExecutor after tool installation to ensure caches are populated
     fn setup_executor(&mut self) -> Result<()> {
         let executor_config = crate::task::task_executor::TaskExecutorConfig {
@@ -2042,6 +2380,7 @@ impl Run {
             secrets_file_dir: self.tmpdir.join("secrets"),
             secrets_denied: self.secrets_denied,
             cli_secrets: self.cli_secrets.take(),
+            affected: self.affected.then(|| self.affected_revisions()),
             sandbox: crate::sandbox::SandboxConfig::from_settings_and_cli(
                 &Settings::get().sandbox,
                 self.deny_all,
@@ -2049,12 +2388,17 @@ impl Run {
                     deny_read: self.deny_read,
                     deny_write: self.deny_write,
                     deny_net: self.deny_net,
+                    deny_unix: self.deny_unix,
                     deny_env: self.deny_env,
                     deny_process: false,
                     deny_temp_write: false,
+                    deny_temp_read: false,
                     allow_read: self.allow_read.clone(),
                     allow_write: self.allow_write.clone(),
+                    allow_list_dirs: vec![],
                     allow_net: self.allow_net.clone(),
+                    allow_connect_port: vec![],
+                    allow_unix: self.allow_unix.clone(),
                     allow_env: self.allow_env.clone(),
                     pass_through_env: vec![],
                     cache_env: vec![],
@@ -2153,7 +2497,7 @@ impl Run {
         use crate::file;
         use crate::ui;
         if self.task_cache.enabled() && task.cache.as_ref().is_some_and(|cache| cache.enabled) {
-            Settings::get().ensure_experimental("task artifact caching")?;
+            Settings::get().ensure_experimental(mise_config::experimental::TASK_CACHE.what)?;
         }
         if task.rust_cache.as_ref().is_some_and(|cache| cache.enabled) {
             deprecated_at!(
@@ -2164,7 +2508,8 @@ impl Run {
             );
         }
         if !task.pass_through_env.is_empty() {
-            Settings::get().ensure_experimental("task environment pass-through")?;
+            Settings::get()
+                .ensure_experimental(mise_config::experimental::TASK_PASS_THROUGH_ENV.what)?;
         }
         if let Some(path) = &task.file
             && path.exists()
@@ -2239,20 +2584,19 @@ fn start_task_run(
     Some(history.start(&task.name, task.args.clone(), env_resolved))
 }
 
-/// Task arguments as history stores them: URL credentials removed, as terminal output does,
-/// then the registered secrets.
-fn history_args(config: &Config, task: &Task) -> Vec<String> {
-    task.args.iter().map(|a| history_arg(config, a)).collect()
+/// Task arguments as history stores them: URL credentials and registered secrets removed, as
+/// terminal output does, both found in the argument as written.
+fn history_args(task: &Task) -> Vec<String> {
+    task.args.iter().map(|a| history_arg(a)).collect()
 }
 
-fn history_arg(config: &Config, arg: &str) -> String {
-    config.redact(&mise_util::redactions::redact_url_userinfo_in_arg(arg))
+fn history_arg(arg: &str) -> String {
+    mise_util::redactions::redact_output_in_arg(arg)
 }
 
 /// Record how a started task ended.
 async fn finish_task_run(
     history: &Arc<crate::task::task_history::TaskHistory>,
-    config: &Config,
     task: &Task,
     id: crate::task::task_history::PendingRunId,
     result: &Result<crate::task::task_executor::TaskRunOutcome>,
@@ -2261,7 +2605,7 @@ async fn finish_task_run(
 ) {
     let (status, exit_code) = history_status(result, panicked, cancelled);
     // Redacted again now that the task's own env has registered its secrets.
-    let args = history_args(config, task);
+    let args = history_args(task);
     let history = history.clone();
     // The write takes a file lock, so it stays off the async workers.
     if let Err(err) =
@@ -2364,6 +2708,29 @@ fn display_task_help(task: &Task) -> Result<()> {
     Ok(())
 }
 
+/// Whether the task's usage spec takes `-h`/`--help` in `args` as a request for help.
+///
+/// Asks usage's parser rather than scanning the words, so a spec that disables help, a declared
+/// flag named `-h`, and a flag's value are all kept as the arguments they are. Only the words are
+/// read: no `choices run=` command runs, and environment values and defaults are not checked.
+fn asks_for_help(spec: &usage::Spec, task_name: &str, args: &[String]) -> bool {
+    use usage::parse::{Parser, TokenRole};
+    let argv = once(task_name.to_string())
+        .chain(args.iter().cloned())
+        .collect_vec();
+    let tokens = match Parser::new(spec)
+        .without_running_commands()
+        .explain_refused(&argv)
+    {
+        Ok(out) => out.tokens,
+        Err(tokens) => tokens,
+    };
+    tokens
+        .iter()
+        .flat_map(|token| &token.roles)
+        .any(|role| matches!(role, TokenRole::Builtin { spelling } if spelling == "-h" || spelling == "--help"))
+}
+
 fn render_usage_help(spec: &usage::Spec, args: &[String]) -> String {
     let cmd = usage_command_for_args(spec, args);
     let style = if console::colors_enabled() {
@@ -2377,6 +2744,22 @@ fn render_usage_help(spec: &usage::Spec, args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// History matches a secret that is a whole URL in the argument as
+    /// written, before its query token is marked.
+    #[test]
+    fn history_hides_an_argument_that_is_a_registered_url() {
+        let url = "https://history-host-3b9a.example/private?token=T&path=HIDDEN";
+        {
+            let mut redactor = mise_util::redactions::GLOBAL_REDACTOR.lock().unwrap();
+            *redactor = redactor.with_additional([url.to_string()]);
+        }
+        assert_eq!(history_arg(url), "[redacted]");
+        assert_eq!(
+            history_arg("https://other.example/x?token=T&ref=main"),
+            "https://other.example/x?token=[redacted]&ref=main"
+        );
+    }
 
     #[test]
     fn test_panic_payload_message_from_static_str() {

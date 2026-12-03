@@ -12,10 +12,12 @@ description: "Show what applying bootstrap resources would change"
 Show what applying bootstrap resources would change
 
 Covers accounts, packages, files and directories, system and user services,
-the firewall, and Compose projects, in dependency order. Repositories,
-dotfiles, shell activation, macOS defaults, LaunchAgents, systemd user
-units, the login shell, tools, hooks, and the `bootstrap` task are not
-planned; preview the whole run with `mise bootstrap --dry-run`.
+the firewall, Compose projects, Git repositories, and macOS Spotlight
+indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
+activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+units, the login shell, tools, and the `bootstrap` task are not planned;
+preview the whole run with `mise bootstrap --dry-run`.
 
 ## Flags
 - **`-J --json`** — Output a stable machine-readable plan in JSON format
@@ -23,6 +25,9 @@ planned; preview the whole run with `mise bootstrap --dry-run`.
 
   A resource's state is unknown when mise cannot reach its declared state on its own, for example a package whose manager is not available on this machine or cannot install the pinned version, or a service whose unit does not exist.
 - **`--prompt-secrets`** — Prompt securely for missing bootstrap secret inputs
+- **`--unprivileged`** — Never ask for a sudo password; report state only root can read as unknown
+
+  Files, directories, and the firewall that only root can inspect show `unknown (needs sudo)` instead, unless mise runs as root or `sudo -n` already works (a NOPASSWD rule or cached credentials). `mise bootstrap remote status` plans hosts this way.
 - **`-h --help`** — Print help
 
 ## Examples

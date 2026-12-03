@@ -9,7 +9,7 @@ source_code_link_template #"""
 {%- set path = path | replace(from="bootstrap/dotfiles", to="dotfiles") -%}
 {%- endif -%}
 {%- if path == "daemons/providers" or path is starting_with(pat="daemons/providers/") -%}
-{%- set path = "daemons/providers.rs" -%}
+{%- set path = "daemons/provider_commands.rs" -%}
 {%- elif path == "daemons" or path is starting_with(pat="daemons/") -%}
 {%- set path = "cli/daemons.rs" -%}
 {%- elif path == "dotfiles/history" -%}
@@ -211,7 +211,7 @@ complete installed_tool run="mise ls -i | awk '{print $1}' | uniq"
 complete plugin run="mise plugins --core --user"
 complete prefix run="mise ls-remote -- {{words[PREV] | shell_quote}}"
 complete setting run="mise settings --complete" descriptions=#true
-complete task run="mise tasks ls --complete" descriptions=#true
+complete task run="mise tasks ls --complete --complete-word {{words[CURRENT] | shell_quote}}" descriptions=#true
 complete tool run="mise search --complete -- {{words[CURRENT] | shell_quote}}" descriptions=#true
 complete env_var run="mise set --complete | awk '{print $1\"=\"}'"
 complete env_key run="mise set --complete"
@@ -470,6 +470,87 @@ cmd asdf hide=#true help="[internal] simulates asdf for plugins that call \"asdf
     arg "[ARGS]…" help="all arguments" required=#false double_dash=automatic var=#true
     complete args type=command_args
 }
+cmd audit help="Check tool versions for known vulnerabilities" effect=read {
+    long_help #"""
+Check tool versions for known vulnerabilities
+
+Looks up each tool version the current config uses in the OSV.dev
+vulnerability database and lists the advisories that affect it. Exits
+with status 1 when it finds any. Run `mise upgrade --vulnerable` to
+upgrade only the affected tools.
+
+Package registry tools (npm, pipx, cargo, gem, go, dotnet) are looked up
+by package name. Tools released from GitHub (github, aqua, packslip) are
+looked up by repository and release tag, and Go programs also as Go
+modules. Of the core tools, go, node, python, deno, bun and erlang are
+covered. Other tools are listed as not checked.
+
+Severity is the rating the advisory database gives, or else the one the
+advisory's CVSS vector (v4, v3 or v2) scores. `--json` also gives that
+vector and its base score.
+
+`--monorepo` checks the monorepo root and every directory in
+`[monorepo].config_roots` in one run, each with the configs it would see if
+mise ran there. The table and `--json` list a tool version once however many
+of them ask for it, while SARIF has a result for each file that asks. A
+`[tool_alias]` that gives a tool another backend has to be the same in all
+of these directories and in the current one, or the audit fails.
+
+`--no-global` leaves out the tools that only global and system configs or
+`MISE_<TOOL>_VERSION` environment variables ask for, so that the result
+depends on the project alone.
+
+`--json` prints an object with two lists. Each entry of `vulnerabilities`
+has `tool`, `version`, `id`, `aliases`, `severity`, `cvss`, `summary`,
+`fixed`, `url` and `source`, and each entry of `unchecked` has `tool`,
+`version` and `source`. `source` says what asked for the version: its
+`type`, and the `path` of the file when it is one.
+
+`--format sarif` prints a SARIF 2.1.0 log, which GitHub code scanning
+accepts. Each result points at the line of the config file that asks for
+the tool, relative to the root of the git repository. An advisory for a
+version that no file asks for, such as one named on the command line, has
+no location to report, so it is listed as a notification instead of a
+result. Nothing is printed when a version does not resolve, so a partial
+report cannot close alerts.
+"""#
+    flag "-J --json" help="Output in JSON format, the same as `--format json`" overrides=--format
+    flag --format help="Output format [default: table]" overrides=--json {
+        arg <FORMAT> {
+            choices {
+                choice table
+                choice json
+                choice sarif
+            }
+        }
+    }
+    flag --monorepo help="Also check the tools of every config root in `[monorepo].config_roots`" env=MISE_MONOREPO {
+        long_help #"""
+Also check the tools of every config root in `[monorepo].config_roots`
+
+Requires `monorepo_root = true` and an explicit `config_roots` list in the
+monorepo root's config. Uses the active MISE_ENV.
+"""#
+    }
+    flag --no-global help="Skip tools from global and system configs and `MISE_<TOOL>_VERSION` environment variables"
+    flag --no-header help="Do not print the table header"
+    flag "-h --help" help="Print help" action=help builtin=#true
+    arg "[TOOL@VERSION]…" help="Tools to check, such as `node` or `node@20`" help_long=#"""
+Tools to check, such as `node` or `node@20`
+
+Checks every tool in the current config when omitted.
+"""# required=#false var=#true
+    example #"""
+mise audit
+Tool        Version  ID                   Severity  Fixed    Summary
+npm:lodash  4.17.15  GHSA-35jh-r3h4-6jhm  high      4.17.21  Command Injection in lodash
+go          1.22.0   GO-2024-2887         -         1.22.4   Unexpected behavior from Is methods for IPv4-mapped IPv6 addresses in net/netip
+"""# help="Check every tool in the current config"
+    example "mise audit node python" help="Check only some tools"
+    example "mise audit --json" help="Print the advisories as JSON"
+    example "mise audit --monorepo --no-global" help="Check every project of a monorepo, without your global tools"
+    example "mise audit --format sarif > mise-audit.sarif" help="Write a report for GitHub code scanning"
+}
 cmd backends help="Manage backends" effect=read {
     alias b backend backend-list
     long_help #"""
@@ -502,6 +583,10 @@ from the backend recorded in mise.lock and warns that the registry has a
 newer one. This moves those lock entries to the registry's backend at the
 same versions, relocks them to record the new backend's checksums and URLs,
 and reinstalls installed versions so they come from the new backend.
+
+A tool is left alone when the registry's backend is an `aqua:` recipe that
+does not support this platform. Naming such a tool is an error, and nothing
+is switched. Other backends and release assets are not checked.
 
 It covers the lockfiles `mise lock` writes: the current project's, or the
 global config's with `--global`.
@@ -545,11 +630,12 @@ parts as `--only` and `--skip` accept them, followed by any condition.
 
 1. `accounts`, then `plugins` (package manager plugins)
 2. `files` with `phase = "pre-packages"`, then built-in `packages`
-3. The remaining `files`, then `services`, `firewall`, and `compose`
+3. The remaining `files`, then `ssh`, `services`, `firewall`, and `compose`
 4. `repos`, then `dotfiles`
-5. `mise-shell-activate`, `macos-defaults`, and `macos-launchd-agents`
+5. `mise-shell-activate`, `macos-defaults`, `macos-launchd-agents`, and
+   `macos-launchd-daemons`
 6. `linux-systemd-units`, then `user` (the login shell)
-7. `tools`
+7. `tools`, then `[bootstrap.tools]` for other accounts
 8. Plugin `packages`, then user `services` with `requires_tools = true`
 9. `task` (the `bootstrap` task, if defined), then `final-hook`
 
@@ -617,6 +703,13 @@ Hooks and the `bootstrap` task are printed instead of run.
     flag "-y --yes" help="Skip confirmation prompts"
     flag --skip-dirty help="Skip configured repositories with local changes instead of failing"
     flag --force-dotfiles help="Overwrite existing files that conflict with whole-file dotfile entries"
+    flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting" {
+        long_help #"""
+Skip `restart_when` checks: restart services that need it without waiting
+
+A service entry with `restart_when` is restarted or stopped only once its check exits 0, such as one that says it has no work in progress. With this flag, a service that this run has to restart or stop is changed right away, interrupting whatever the check waits for. A service that needs no change is not restarted. See https://mise.jdx.dev/bootstrap/services.html#restart-when.
+"""#
+    }
     flag --prune-dotfiles help="Remove files that dotfile groups deployed but no active entry deploys now" {
         long_help #"""
 Remove files that dotfile groups deployed but no active entry deploys now
@@ -636,6 +729,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 choice packages
                 choice accounts
                 choice files
+                choice ssh
                 choice services
                 choice firewall
                 choice compose
@@ -647,9 +741,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                 choice macos-defaults {
                     alias defaults hide=#true
                 }
+                choice settings
                 choice macos-launchd-agents {
                     alias launchd hide=#true
                 }
+                choice macos-launchd-daemons
                 choice linux-systemd-units {
                     alias systemd hide=#true
                 }
@@ -661,6 +757,14 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
         }
     }
     flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
+    flag --forwarded-env help="Environment variables `mise bootstrap remote` forwarded to this run" var=#true hide=#true {
+        long_help #"""
+Environment variables `mise bootstrap remote` forwarded to this run
+
+Their values are redacted from mise's own output, such as hook command lines, from the start; what a hook or task prints itself is not. A mise too old to know the flag refuses it before running anything, so a forwarded secret never reaches a mise that would print it.
+"""#
+        arg <NAME>
+    }
     flag --prompt-vars help="Ask for `[vars]` entries that declare a `prompt` and have no saved answer" {
         long_help #"""
 Ask for `[vars]` entries that declare a `prompt` and have no saved answer
@@ -687,6 +791,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                 choice packages
                 choice accounts
                 choice files
+                choice ssh
                 choice services
                 choice firewall
                 choice compose
@@ -698,9 +803,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                 choice macos-defaults {
                     alias defaults hide=#true
                 }
+                choice settings
                 choice macos-launchd-agents {
                     alias launchd hide=#true
                 }
+                choice macos-launchd-daemons
                 choice linux-systemd-units {
                     alias systemd hide=#true
                 }
@@ -722,11 +829,21 @@ Also fast-forwards a checkout that `--from` or `--adopt` reuses. Without either,
         long_help #"""
 Upgrade installed packages and tools as well as installing missing ones
 
-In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
+In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` after installing; in the tools phase, runs `mise upgrade` (without `--bump`) after installing. Package pins and tool version ranges are respected. Tools in `[bootstrap.tools]` for other accounts get no `mise upgrade` pass; they go through `mise install`, which installs a newer release of a version such as `latest`. Does not update mise itself, repositories, or container images, and does not restart services; see `--update` for repositories and `mise self-update` for mise.
+"""#
+    }
+    flag --self-update help="Update mise itself first, then run the bootstrap with the new version" {
+        long_help #"""
+Update mise itself first, then run the bootstrap with the new version
+
+Runs `mise self-update`, then runs this bootstrap again in a new process, so every phase uses the new mise. If the update fails, nothing is applied. Combine it with `--upgrade` to update mise, then every package and tool (`[bootstrap.tools]` gets no `mise upgrade` pass). Skipped by `--dry-run`, and for a subcommand.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
     cmd __apply-account-plan hide=#true effect=destructive {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __account-tools-plan hide=#true effect=destructive {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __apply-service-plan hide=#true effect=destructive {
@@ -742,6 +859,12 @@ In the packages phase, runs the equivalent of `mise bootstrap packages upgrade` 
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __inspect-firewall-plan hide=#true effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __read-authorized-keys hide=#true effect=read {
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd __install-command-line-tools hide=#true effect=write {
         flag "-h --help" help="Print help" action=help builtin=#true
     }
     cmd __service-exec hide=#true help="Run a user service that carries an environment (Windows, internal)" {
@@ -762,22 +885,46 @@ and stays for its lifetime as the process Task Scheduler tracks.
         flag "-h --help" help="Print help" action=help builtin=#true
         arg <NAME> help="The user service to run"
     }
-    cmd accounts subcommand_required=#true help="Manage Linux users and groups" effect=read {
+    cmd __as-user hide=#true help="Apply one bootstrap part as this account, from a configuration on stdin" effect=destructive {
         long_help #"""
-Manage Linux users and groups
+Apply one bootstrap part as this account, from a configuration on stdin
+
+A root bootstrap acting for an account (see `mise bootstrap pull install
+--user`) starts this as that account for each part that belongs to it,
+and streams a copy of its configuration on stdin. The first part of each
+root run replaces `bootstrap-user/config` in mise's state directory,
+which only this account can read, with the copy, and `mise bootstrap --only <PART>` runs there, trusted,
+without hooks: the root bootstrap runs those.
+"""#
+        flag --part help="The part to apply, as `--only` names it" required=#true {
+            arg <PART>
+        }
+        flag --dry-run help="Show what would change without changing anything"
+        flag --update help="Refresh package metadata and update repositories first"
+        flag --upgrade help="Upgrade installed packages and tools as well"
+        flag --skip-dirty help="Skip repositories with uncommitted changes"
+        flag --prune-dotfiles help="Remove dotfiles that are no longer declared"
+        flag --run help="The root run this part belongs to; its first part replaces the copy" required=#true {
+            arg <ID>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
+    cmd accounts subcommand_required=#true help="Manage Linux and macOS users and groups" effect=read {
+        long_help #"""
+Manage Linux and macOS users and groups
 
 Creates, updates, or removes the local accounts declared in
-`[bootstrap.users]` and `[bootstrap.groups]` on Linux. Run `status` or
+`[bootstrap.users]` and `[bootstrap.groups]` on Linux and macOS. Run `status` or
 `apply --dry-run` before changing user IDs, group memberships, or account
 state.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Create, update, or remove the configured Linux users and groups" effect=destructive {
+        cmd apply help="Create, update, or remove the configured Linux and macOS users and groups" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show the state of the configured Linux users and groups" effect=read {
+        cmd status help="Show the state of the configured Linux and macOS users and groups" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if any account differs from the config (all are still listed)"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -990,6 +1137,22 @@ Use exclusions for logs, caches, databases, and session state. For files you wan
             arg <GLOB> help="A glob such as `~/.config/hypr/plugins/**`"
             example "mise dot exclude '~/.codex/sessions/**'" help="Never save Codex session logs"
         }
+        cmd files help="List a directory's files and whether each one is tracked" effect=read {
+            long_help #"""
+List a directory's files and whether each one is tracked
+
+Shows each file and subdirectory with its tracking state: `tracked` (with the entry that covers it), `excluded` (with the rule that leaves it out), `omitted` (covered, but a capture skips it, such as a credential-like file), or `untracked`. A subdirectory shows how many tracked files it holds, and is `partial` when it is not tracked itself, or is excluded, but holds tracked files. A path kept in local-only history is one `local` row, listed in full by `mise dot --local files PATH`. `--tracked` and `--untracked` split the rows: `partial` and `local` rows are listed by `--tracked`. Relative paths are read from the current directory.
+"""#
+            flag "-r --recursive" help="List files in subdirectories too, instead of one row per subdirectory"
+            flag --tracked help="Only show what is tracked"
+            flag --untracked help="Only show what holds nothing tracked"
+            flag "-J --json" help="Output in JSON format"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[PATH]" help="The directory or file to list; defaults to the current directory" required=#false
+            example "mise dot files" help="Show what is tracked in the current directory"
+            example "mise dot files ~/.config/hypr" help="Show what is tracked in ~/.config/hypr"
+            example "mise dot files -r --untracked ~/.config/nvim" help="List every file under ~/.config/nvim that history does not save"
+        }
         cmd history help="Browse saved versions of your tracked files" effect=read {
             long_help #"""
 Browse saved versions of your tracked files
@@ -1159,7 +1322,7 @@ See https://mise.jdx.dev/dotfiles/sync.html
                 long_help #"""
 Connect an origin repository
 
-Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise shows the sync mode and the tracked files before you confirm, then runs the first sync. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
+Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
 """#
@@ -1175,15 +1338,15 @@ Reconnecting a repository this machine already follows keeps that connection's b
                     long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no automatic network calls: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
 """#
                     arg <MODE>
                 }
-                flag "-y --yes" help="Skip the confirmation prompt"
+                flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
                 flag "-h --help" help="Print help" action=help builtin=#true
                 arg <URL> help="The repository URL (any Git URL; use a private repository)"
                 example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
-                example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect without automatic network activity"
+                example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
             }
             example "mise dot origin" help="Show the connected repository"
             example "mise dot origin set git@github.com:you/dotfiles.git" help="Connect a repository"
@@ -1211,7 +1374,7 @@ Write fetched changes from other machines to tracked files
 
 Writes the changes that the last `mise dot sync` fetched from your other machines. (`mise dot apply` deploys your own `[dotfiles]` entries; `pull` writes what other machines pushed.) `pull` restores tracked paths, including tracked symlinks, but never deploys `copy`, `symlink`, or `template` entries: when a tracked file is the source of one, `pull` updates the source, and `mise dot apply` then writes the target your application reads. mise saves a checkpoint first, so `mise dot undo` reverses the whole pull, and runs the matching `[history.reload]` commands after writing.
 
-A pull applies every incoming change together, including config files and the files they reference; it does not take paths. Nothing is written if an incoming config file does not parse, a file has unsaved local edits, your own checkout has staged Git changes, or a file changed on both sides. A file that changed on both sides is a conflict: compare the two versions with `mise dot conflicts`, then resolve it with `--take-remote` or `--keep-local`, or resolve every conflict with `--take-remote-all` or `--keep-local-all`. While any conflict remains, pushing and applying stop for all tracked files; local history and fetching continue.
+A pull applies every incoming change together, including config files and the files they reference; it does not take paths. The path given to `--take-remote` or `--keep-local` says which conflict to decide, not which files to write: once no conflict is left undecided, the same command writes every incoming change. Add `--dry-run` to see them first. Nothing is written if an incoming config file does not parse, a file has unsaved local edits, your own checkout has staged Git changes, or a file changed on both sides. A file that changed on both sides is a conflict: compare the two versions with `mise dot conflicts`, then resolve it with `--take-remote` or `--keep-local`, or resolve every conflict with `--take-remote-all` or `--keep-local-all`. While any conflict remains, pushing and applying stop for all tracked files; local history and fetching continue.
 
 In `sync` mode the watcher pulls on its own when there are no conflicts. When incoming config declares more tracked files, their versions from the origin are written in the same pull.
 """#
@@ -1356,7 +1519,7 @@ The watcher does this on its own in `sync` and `fetch-only` mode (the `history.s
             long_help #"""
 Track a file or directory in place
 
-Adds a `[dotfiles]` entry with `mode = "track"` to your global config: the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
+Adds a `[dotfiles]` entry with `mode = "track"` to your global config (or to the `write_targets.dotfiles` file when that setting is set): the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
 
 `--os` and `--profile` declare a variant: machines that match the platform or config environment keep their own version of the file, so a Mac and a Linux machine can have different contents at the same path. `--machine` gives every machine its own version instead, for files such as a monitor layout that should never be applied on another machine.
 
@@ -1376,7 +1539,7 @@ See https://mise.jdx.dev/dotfiles/history.html
             flag "-y --yes" help="Accepted for compatibility; track no longer asks to confirm the paths"
             flag "-n --dry-run" help="Show what each path expands to (files, size, what is left out) without tracking it"
             flag "-h --help" help="Print help" action=help builtin=#true
-            arg <PATH>… help="Paths to track (absolute or starting with ~/)" var=#true
+            arg <PATH>… help="Paths to track (a relative path starts from the current directory)" var=#true
             example "mise dot track ~/.zshrc ~/.config/hypr" help="Track a file and a directory"
             example "mise dot track --dry-run ~/.codex" help="Show what tracking a directory would save"
             example "mise dot track ~/.zshrc --os macos" help="Keep a separate version for macOS machines"
@@ -1491,23 +1654,23 @@ edit, use `[dotfiles]` and `mise dotfiles`.
         example "mise bootstrap files apply --dry-run" help="Show what would change"
         example "mise bootstrap files apply --yes" help="Apply without a prompt"
     }
-    cmd firewall subcommand_required=#true help="Manage the Linux host firewall from `[bootstrap.linux.firewall]`" effect=read {
+    cmd firewall subcommand_required=#true help="Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
         long_help #"""
-Manage the Linux host firewall from `[bootstrap.linux.firewall]`
+Manage the host firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`
 
-Works with nftables, firewalld, or UFW, and keeps mise's rules separate from
-other host rules. Over SSH, mise refuses a default incoming policy of deny
-or reject unless a rule allows the current connection or the config sets
-`allow_lockout = true`. Check `apply --dry-run` before applying a policy to
-a remote machine.
+On Linux it works with nftables, firewalld, or UFW, and keeps mise's rules
+separate from other host rules. On macOS it drives the Application Firewall
+with `socketfilterfw`. Over SSH, mise refuses a policy that would block the
+current connection unless the config sets `allow_lockout = true`. Check
+`apply --dry-run` before applying a policy to a remote machine.
 """#
         flag "-h --help" help="Print help" action=help builtin=#true
-        cmd apply help="Apply the firewall from `[bootstrap.linux.firewall]`" effect=destructive {
+        cmd apply help="Apply the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
-        cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]`" effect=read {
+        cmd status help="Show the state of the firewall from `[bootstrap.linux.firewall]` or `[bootstrap.macos.firewall]`" effect=read {
             flag "-J --json" help="Output in JSON format"
             flag --missing help="Exit with status 1 if the firewall differs from the config"
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -1525,6 +1688,7 @@ This older spelling keeps working.
         cmd apply hide=#true help="Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`" effect=write {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status hide=#true help="Show the state of the configured LaunchAgents" effect=read {
@@ -1556,6 +1720,7 @@ on macOS and Windows, use `[bootstrap.services]`.
             cmd apply help="Install and start the configured systemd user units" effect=write {
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-y --yes" help="Skip the confirmation prompt"
+                flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
             cmd status help="Show the state of the configured systemd user units" effect=read {
@@ -1565,17 +1730,57 @@ on macOS and Windows, use `[bootstrap.services]`.
             }
         }
     }
-    cmd macos subcommand_required=#true help="Manage macOS preferences and LaunchAgents from `[bootstrap.macos]`" effect=read {
+    cmd macos subcommand_required=#true help="Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools" effect=read {
+        long_help #"""
+Manage macOS preferences, LaunchAgents, LaunchDaemons, and the Xcode Command Line Tools
+
+Preferences come from `[bootstrap.settings.macos]`, LaunchAgents and
+LaunchDaemons from `[bootstrap.macos.launchd]`, and the Command Line Tools
+from `[bootstrap.macos] command_line_tools`.
+"""#
         flag "-h --help" help="Print help" action=help builtin=#true
+        cmd command-line-tools subcommand_required=#true help="Install the Xcode Command Line Tools without the GUI dialog" effect=read {
+            long_help #"""
+Install the Xcode Command Line Tools without the GUI dialog
+
+With `command_line_tools = true` in `[bootstrap.macos]`, `mise bootstrap`
+installs the tools before system packages when they are missing. These
+commands check or install them on their own, whatever the config says.
+
+The tools count as installed when `xcode-select -p` succeeds and
+/Library/Developer/CommandLineTools/usr/bin/git exists. mise installs them
+with `softwareupdate`, as root, so it works over SSH where
+`xcode-select --install` would open a dialog nobody can click.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            cmd apply help="Install the Xcode Command Line Tools if they are missing" effect=write {
+                flag "-n --dry-run" help="Show what would change without changing anything"
+                flag "-h --help" help="Print help" action=help builtin=#true
+                example "mise bootstrap macos command-line-tools apply --dry-run" help="Say whether the tools would be installed"
+                example "mise bootstrap macos command-line-tools apply"
+            }
+            cmd status help="Show whether the Xcode Command Line Tools are installed" effect=read {
+                flag "-J --json" help="Output in JSON format"
+                flag --missing help="Exit with status 1 if the tools are not installed"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+        }
         cmd defaults subcommand_required=#true help="Manage macOS preferences such as Dock, Finder, and keyboard settings" effect=read {
             long_help #"""
 Manage macOS preferences such as Dock, Finder, and keyboard settings
 
-Applies `[bootstrap.macos.defaults]`, `[[bootstrap.macos.defaults_entries]]`,
-and the `[bootstrap.macos.dock]`, `finder`, `keyboard`, and `trackpad`
-sections. Preferences are written the way `defaults write` writes them.
-mise does not restart apps: Dock, Finder, and some others show a change
-only after they relaunch.
+Applies `[bootstrap.settings.macos]`: its `defaults`, `dock`, `finder`,
+`keyboard`, `trackpad`, and `login_items` tables, and its
+`[[bootstrap.settings.macos.defaults_entries]]` array of tables.
+Preferences are written the way `defaults write` writes them. mise does not
+restart apps: Dock, Finder, and some others show a change only after they
+relaunch. It also sets `[bootstrap.settings.macos.power]` with `pmset` and
+`scope = "system"` preferences in /Library/Preferences, both with sudo,
+turns Spotlight indexing on or off, as `[bootstrap.settings.macos.spotlight]`
+declares, with `sudo mdutil -a`, for the volumes mounted when it runs that
+Spotlight can index, and fails when a `[bootstrap.settings.macos.expect]`
+check does not hold. Other `[bootstrap.settings.<plugin>]` sections are applied by
+bootstrap settings plugins through `mise bootstrap settings`.
 """#
             flag "-h --help" help="Print help" action=help builtin=#true
             cmd apply help="Write the configured macOS preferences" effect=write {
@@ -1604,11 +1809,35 @@ with `scope = "user"`.
             cmd apply help="Install and load LaunchAgents from `[bootstrap.macos.launchd.agents]`" effect=write {
                 flag "-n --dry-run" help="Show what would change without changing anything"
                 flag "-y --yes" help="Skip the confirmation prompt"
+                flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
             cmd status help="Show the state of the configured LaunchAgents" effect=read {
                 flag "-J --json" help="Output in JSON format"
                 flag --missing help="Exit with status 1 if any LaunchAgent differs from the config (all are still listed)"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+        }
+        cmd launchd-daemons subcommand_required=#true help="Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=read {
+            long_help #"""
+Manage macOS LaunchDaemons from `[bootstrap.macos.launchd.daemons]`
+
+Writes each daemon to /Library/LaunchDaemons/dev.mise.<name>.plist, owned
+by root:wheel with mode 0644, and loads it into the system domain, so it
+runs at boot without anyone logged in. Writing the plist and running
+`launchctl` need root, so mise asks for sudo, but only when a daemon has to
+change. A loaded daemon whose plist matches is left alone.
+"""#
+            flag "-h --help" help="Print help" action=help builtin=#true
+            cmd apply help="Install and load LaunchDaemons from `[bootstrap.macos.launchd.daemons]`" effect=write {
+                flag "-n --dry-run" help="Show what would change without changing anything"
+                flag "-y --yes" help="Skip the confirmation prompt"
+                flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
+                flag "-h --help" help="Print help" action=help builtin=#true
+            }
+            cmd status help="Show the state of the configured LaunchDaemons" effect=read {
+                flag "-J --json" help="Output in JSON format"
+                flag --missing help="Exit with status 1 if any LaunchDaemon differs from the config (all are still listed)"
                 flag "-h --help" help="Print help" action=help builtin=#true
             }
         }
@@ -1672,7 +1901,8 @@ Install or remove packages to match `[bootstrap.packages]`
 
 Installs each configured package that is missing or does not match its
 declared version, and removes packages declared `state = "absent"` on the
-managers that support removal (pacman, scoop, snap, and zypper). On other
+managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+when it layers packages with rpm-ostree). On other
 managers, an installed package declared absent is left in place with a
 warning; `apply` fails for it only when you pass `--manager` or name the
 package.
@@ -1694,7 +1924,7 @@ or pass `--manager`, an unavailable manager is an error instead of a skip.
                 long_help #"""
 Refresh package manager metadata first, where the manager supports it
 
-For example, apt runs `apt-get update` and dnf adds `--refresh`. brew, brew-cask, flatpak, flatpak-user, macos-app, mas, and snap ignore this flag.
+For example, apt runs `apt-get update` and dnf adds `--refresh`. brew, brew-cask, choco, flatpak, flatpak-user, macos-app, mas, and snap ignore this flag.
 """#
             }
             flag "-h --help" help="Print help" action=help builtin=#true
@@ -1937,10 +2167,12 @@ fi
 Show what applying bootstrap resources would change
 
 Covers accounts, packages, files and directories, system and user services,
-the firewall, and Compose projects, in dependency order. Repositories,
-dotfiles, shell activation, macOS defaults, LaunchAgents, systemd user
-units, the login shell, tools, hooks, and the `bootstrap` task are not
-planned; preview the whole run with `mise bootstrap --dry-run`.
+the firewall, Compose projects, Git repositories, and macOS Spotlight
+indexing, in dependency order. Hooks are listed with the action `run`, since a command cannot be diffed;
+they do not count as changes for `--detailed-exitcode`. Dotfiles, shell
+activation, macOS defaults, LaunchAgents and LaunchDaemons, systemd user
+units, the login shell, tools, and the `bootstrap` task are not planned;
+preview the whole run with `mise bootstrap --dry-run`.
 """#
         flag "-J --json" help="Output a stable machine-readable plan in JSON format"
         flag --detailed-exitcode help="Exit 0 if nothing would change, 2 if something would, 1 on errors or unknown state" {
@@ -1951,6 +2183,13 @@ A resource's state is unknown when mise cannot reach its declared state on its o
 """#
         }
         flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
+        flag --unprivileged help="Never ask for a sudo password; report state only root can read as unknown" {
+            long_help #"""
+Never ask for a sudo password; report state only root can read as unknown
+
+Files, directories, and the firewall that only root can inspect show `unknown (needs sudo)` instead, unless mise runs as root or `sudo -n` already works (a NOPASSWD rule or cached credentials). `mise bootstrap remote status` plans hosts this way.
+"""#
+        }
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise bootstrap plan" help="Show the planned changes"
         example "mise bootstrap plan --json" help="Print the plan as JSON"
@@ -1981,6 +2220,193 @@ It does not ask for confirmation.
             flag "-h --help" help="Print help" action=help builtin=#true
         }
     }
+    cmd pull subcommand_required=#true help="Keep this host converged with a configuration repository, as root" effect=read {
+        long_help #"""
+Keep this host converged with a configuration repository, as root
+
+`install` pins a repository URL, a ref, and the SSH keys allowed to sign
+its commits, then installs a LaunchDaemon (macOS) or a systemd timer
+(Linux) that runs `mise bootstrap pull run` on an interval. Each run
+fetches the ref from the pinned URL and applies its commit with
+`mise bootstrap --yes` only if the commit's SSH signature verifies against
+the pinned signers and it fast-forwards the last commit that applied.
+Unsigned commits, other signers, rewound or rewritten history, and a
+checkout whose origin changed are refused and reported by `status`.
+
+See https://mise.jdx.dev/bootstrap/pull.html.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd install help="Pin a repository and its signers, and install the service that applies it" effect=destructive {
+            long_help #"""
+Pin a repository and its signers, and install the service that applies it
+
+Run as root. Copies `--allowed-signers` into the pull directory and writes
+`pull.toml` there with the URL, ref, environments and interval; nothing in
+the repository can change them later. Then writes
+`/Library/LaunchDaemons/dev.mise.bootstrap-pull.plist` and loads it, or
+writes `mise-bootstrap-pull.service` and `.timer` to `/etc/systemd/system`
+and enables the timer. The first run starts right away.
+
+The service runs the mise executable that first ran `install`, or
+`--mise-bin`. It must be owned by root and writable only by root, as must every
+directory above it.
+
+Installing again changes only what it is given and keeps the rest of the
+pin, including its signers, so `sudo mise bootstrap pull install
+--self-update` turns on self-update alone. `--no-env`, `--no-user` and
+`--no-self-update` clear a value. A different `--repo` or `--ref` also
+discards the checkout and the run state, so the new ref starts from its
+head. Different `--env` or `--user` values apply the current commit again.
+"""#
+            flag --repo help="The repository to apply: an HTTPS or SSH URL, or a local path" {
+                long_help #"""
+The repository to apply: an HTTPS or SSH URL, or a local path
+
+Required the first time; installing again keeps the pinned one.
+"""#
+                arg <GIT_URL>
+            }
+            flag --ref help="The branch to follow, or a full ref such as `refs/tags/live`" {
+                long_help #"""
+The branch to follow, or a full ref such as `refs/tags/live`
+
+`main` the first time; installing again keeps the pinned one.
+"""#
+                arg <REF>
+            }
+            flag --allowed-signers help="File of SSH keys allowed to sign applied commits" {
+                long_help #"""
+File of SSH keys allowed to sign applied commits
+
+The format of Git's `gpg.ssh.allowedSignersFile` and of `ssh-keygen -Y verify`: one `principal [options] key-type key` per line. Required the first time; installing again keeps the pinned copy.
+"""#
+                arg <FILE>
+            }
+            flag "-E --env" help="Config environments for the bootstrap, as `MISE_ENV`" var=#true conflicts=--no-env {
+                long_help #"""
+Config environments for the bootstrap, as `MISE_ENV`
+
+Repeat the flag or separate names with commas. Without it, the host's own miserc chooses. Installing again keeps the pinned ones.
+"""#
+                arg <ENV> delimiter=,
+            }
+            flag --no-env help="Clear the pinned environments, so the host's own miserc chooses"
+            flag --interval help="How often to fetch, such as `30m` or `1h` (at least one minute)" {
+                long_help #"""
+How often to fetch, such as `30m` or `1h` (at least one minute)
+
+`30m` the first time; installing again keeps the pinned one.
+"""#
+                arg <DURATION>
+            }
+            flag --mise-bin help="The mise executable the service runs" {
+                long_help #"""
+The mise executable the service runs
+
+The first time, the one that runs `install`; installing again keeps the pinned one.
+"""#
+                arg <PATH>
+            }
+            flag --user help="The account the bootstrap acts for, such as the one that owns Homebrew" conflicts=--no-user {
+                long_help #"""
+The account the bootstrap acts for, such as the one that owns Homebrew
+
+The bootstrap still runs as root, but sees this account as `SUDO_USER` and `MISE_BOOTSTRAP_USER`, as if the account had run `sudo mise bootstrap`, and `sudo` in a hook or task keeps it. Homebrew packages, per-user macOS preferences, LaunchAgents, dotfiles, shell activation, repositories and tools are applied as the account. Without it, root acts for itself. Installing again keeps the pinned one.
+"""#
+                arg <NAME>
+            }
+            flag --no-user help="Clear the pinned account, so root acts for itself"
+            flag --self-update help="Keep the mise executable at the newest release" overrides=--no-self-update {
+                long_help #"""
+Keep the mise executable at the newest release
+
+Runs the bootstrap with `--self-update`, which installs the newest eligible signed mise release (see `self_update.minimum_release_age`) over the executable the service runs, then applies the commit with it. Runs with no new commit also check for a new release every `--self-update-interval`, and apply the current commit again with a mise they installed. A failed update fails the run, which is retried like a failed apply. Installing again keeps it on.
+"""#
+            }
+            flag --no-self-update help="Stop updating the mise executable" overrides=--self-update
+            flag --self-update-interval help="How often `--self-update` checks for a new release without a new commit" {
+                long_help #"""
+How often `--self-update` checks for a new release without a new commit
+
+Such as `12h` or `7d`; `1d` when self-update is turned on, and installing again keeps the pinned one. When a run installs a new release, it applies the current commit again with it. `0` updates mise only with an apply: of a new commit, or with `pull run --force`.
+"""#
+                arg <DURATION>
+            }
+            flag --dir help="Directory for the pin, state, log and checkout" {
+                long_help #"""
+Directory for the pin, state, log and checkout
+
+Defaults to /var/db/mise/bootstrap-pull on macOS and /var/lib/mise/bootstrap-pull on Linux, or `MISE_BOOTSTRAP_PULL_DIR`.
+"""#
+                arg <DIR>
+            }
+            flag --no-service help="Write the pin, but no service; run `mise bootstrap pull run` yourself"
+            flag "-n --dry-run" help="Show what would be written without writing it"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "sudo mise bootstrap pull install --repo https://github.com/example/fleet.git --allowed-signers ./allowed_signers --env mac-ci" help="Apply the main branch of a fleet repository every 30 minutes"
+            example "sudo mise bootstrap pull install --repo git@github.com:example/fleet.git --ref refs/tags/live --allowed-signers ./allowed_signers --interval 10m" help="Follow a tag instead of a branch"
+            example "sudo mise bootstrap pull install --self-update" help="Turn on self-update and keep the rest of the pin"
+        }
+        cmd run help="Fetch, verify and apply the pinned repository once" effect=destructive {
+            long_help #"""
+Fetch, verify and apply the pinned repository once
+
+What the service runs. Fetches the pinned ref from the pinned URL and
+applies its commit only if it is signed by an allowed signer and
+fast-forwards the last good commit. The bootstrap runs non-interactively,
+from the checkout, with its output appended to `pull.log`.
+
+When the bootstrap fails, the checkout goes back to the last good commit
+and the failing commit is retried with a growing backoff: on the next run,
+then after waiting twice as long each time, up to a day. A new commit is
+tried at once. Exits with status 1 when the run fetched nothing, refused
+the commit, or failed to apply it.
+"""#
+            flag --dir help="Directory pull mode uses (see `install --dir`)" {
+                arg <DIR>
+            }
+            flag --force help="Apply even when the commit already applied or is backing off" {
+                long_help #"""
+Apply even when the commit already applied or is backing off
+
+The commit is verified as usual.
+"""#
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd status help="Show the pinned repository, the applied commit, the last run and the last error" effect=read {
+            long_help #"""
+Show the pinned repository, the applied commit, the last run and the last error
+
+Needs no root. `last apply` describes the last run that started the
+bootstrap: whether it applied or failed, how long it took, the mise
+version that ran it and the one `--self-update` replaced, and the
+resource counts the bootstrap recorded. The bootstrap's output stays in
+the root-only `pull.log`.
+"""#
+            flag --dir help="Directory pull mode uses (see `install --dir`)" {
+                arg <DIR>
+            }
+            flag "-J --json" help="Output in JSON format"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            example "mise bootstrap pull status" help="Show the state of pull mode"
+            example "mise bootstrap pull status --json" help="Print the pin, state and last-applied record as JSON"
+        }
+        cmd uninstall help="Stop and remove the pull service" effect=destructive {
+            long_help #"""
+Stop and remove the pull service
+
+Unloads and deletes the LaunchDaemon or the systemd units. The pull
+directory stays unless `--purge` is given. What the bootstrap applied
+stays on the host either way.
+"""#
+            flag --dir help="Directory pull mode uses (see `install --dir`)" {
+                arg <DIR>
+            }
+            flag --purge help="Also delete the pull directory: the pin, state, log and checkout"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+    }
     cmd remote help="Bootstrap one or more machines over SSH" effect=destructive {
         long_help #"""
 Bootstrap one or more machines over SSH
@@ -2007,11 +2433,18 @@ copying a token to them. See https://mise.jdx.dev/bootstrap/github-relay.html.
             arg "<GIT_URL|OWNER/REPO>"
         }
         flag --all help="Select every inventory host"
+        flag --ask-sudo-password help="Ask for each target's sudo password once, before anything changes there" conflicts=--sudo-askpass {
+            long_help #"""
+Ask for each target's sudo password once, before anything changes there
+
+mise checks each target's sudo first. For a target whose sudo needs a password, it asks here, one target at a time, checks the password on the target, and then answers every sudo of that target's run with it: hooks, steps, and task commands. Targets whose sudo needs no password are not asked. See https://mise.jdx.dev/bootstrap/remote.html#sudo.
+"""#
+        }
         flag --bootstrap-command help="Shell command, run on each target, that installs mise and puts it on PATH" {
             conflicts "--mise-bin" "--remote-mise" "--install-mise"
             arg <COMMAND>
         }
-        flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+        flag --connect-timeout help="SSH connection timeout in seconds (default: 10)" {
             arg <SECONDS>
         }
         flag --copy-link help="Copy the target of this source-relative symbolic link instead of the link; repeat for more" var=#true {
@@ -2021,8 +2454,9 @@ copying a token to them. See https://mise.jdx.dev/bootstrap/github-relay.html.
         flag --exclude help="Another pattern to leave out of the archive; repeat for more" var=#true {
             arg <PATTERN>
         }
-        flag --fail-fast help="Stop after the first failed target"
+        flag --fail-fast help="Stop after the first failed target (the same as `--max-failures 1`)" conflicts=--max-failures
         flag --force-dotfiles help="Overwrite files on each target that conflict with whole-file dotfile entries"
+        flag --force-restart help="Skip `restart_when` checks on each target: restart services that need it without waiting"
         flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
             arg "<[USER@]HOST>"
         }
@@ -2046,6 +2480,14 @@ Defaults to `~/.local/bin/mise`; pass `--install-mise=<PATH>` for another path.
             arg "[PATH]" required=#false var_min=0 var_max=1
         }
         flag --keep-staging help="Keep the remote staging directory for debugging"
+        flag --max-failures help="Start no more targets once this many have failed" {
+            long_help #"""
+Start no more targets once this many have failed
+
+Targets already running finish. Without it, every selected target runs whatever happens to the others. A failed sudo check before the run (`--ask-sudo-password`, `--sudo-askpass`) counts too; once those reach the limit, the targets that passed their check before then still run, and no more start after the first of them fails.
+"""#
+            arg <N>
+        }
         flag --mise-bin help="Upload this local mise executable, for platforms without an official release binary" {
             conflicts "--remote-mise" "--bootstrap-command"
             arg <PATH>
@@ -2063,6 +2505,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice packages
                     choice accounts
                     choice files
+                    choice ssh
                     choice services
                     choice firewall
                     choice compose
@@ -2074,9 +2517,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice macos-defaults {
                         alias defaults hide=#true
                     }
+                    choice settings
                     choice macos-launchd-agents {
                         alias launchd hide=#true
                     }
+                    choice macos-launchd-daemons
                     choice linux-systemd-units {
                         alias systemd hide=#true
                     }
@@ -2086,6 +2531,54 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--skip`.
                     choice final-hook
                 }
             }
+        }
+        flag --parallel help="Run up to this many targets at the same time (default: 1)" {
+            long_help #"""
+Run up to this many targets at the same time (default: 1)
+
+Targets start in inventory order. With more than one target, each output line starts with the target's name.
+"""#
+            arg <N>
+        }
+        flag --rolling help="Apply in batches and stop at the first batch with a failure or an unhealthy target" {
+            long_help #"""
+Apply in batches and stop at the first batch with a failure or an unhealthy target
+
+The default when `[bootstrap.remote.rollout]` is configured. Each target's health check must pass before the next batch starts. See https://mise.jdx.dev/bootstrap/remote.html#rolling-apply.
+"""#
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+        }
+        flag --no-rolling help="Turn off the rolling apply that `[bootstrap.remote.rollout]` configures" {
+            long_help #"""
+Turn off the rolling apply that `[bootstrap.remote.rollout]` configures
+
+Targets then run as without the table: one at a time, or as `--parallel` and `--max-failures` say.
+"""#
+        }
+        flag --batch-size help="Targets applied at the same time in each batch of a rolling apply (default: 1)" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <N>
+        }
+        flag --health-check-local help="Health check command run here after each target's apply, in a rolling apply" {
+            long_help #"""
+Health check command run here after each target's apply, in a rolling apply
+
+It runs with `sh -c` (`cmd /C` on Windows, which reads the variables as `%MISE_REMOTE_HOST%`), with `MISE_REMOTE_HOST` (the target's name) and `MISE_REMOTE_DESTINATION` (its `[user@]host`) set, and replaces every configured health check.
+"""#
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast" "--health-check-host"
+            arg <COMMAND>
+        }
+        flag --health-check-host help="Health check command run on each target over SSH after its apply, in a rolling apply" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <COMMAND>
+        }
+        flag --health-check-timeout help="How long to retry a failing health check, such as `10m` (default: `5m`)" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <DURATION>
+        }
+        flag --health-check-interval help="Time between health check attempts, such as `15s` (default: `10s`)" {
+            conflicts "--no-rolling" "--parallel" "--max-failures" "--fail-fast"
+            arg <DURATION>
         }
         flag --port help="SSH port, overriding the inventory and SSH config" {
             arg <PORT>
@@ -2110,6 +2603,7 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                     choice packages
                     choice accounts
                     choice files
+                    choice ssh
                     choice services
                     choice firewall
                     choice compose
@@ -2121,9 +2615,11 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
                     choice macos-defaults {
                         alias defaults hide=#true
                     }
+                    choice settings
                     choice macos-launchd-agents {
                         alias launchd hide=#true
                     }
+                    choice macos-launchd-daemons
                     choice linux-systemd-units {
                         alias systemd hide=#true
                     }
@@ -2139,6 +2635,14 @@ Repeat the flag or separate parts with commas. Cannot be combined with `--only`.
         }
         flag --ssh-option help="OpenSSH `-o` option; repeat for multiple options" var=#true {
             arg <OPTION>
+        }
+        flag --sudo-askpass help="Shell command, run here, that prints a target's sudo password" {
+            long_help #"""
+Shell command, run here, that prints a target's sudo password
+
+Like `--ask-sudo-password`, but for runs without a terminal: the command runs once for each target whose sudo needs a password, with `MISE_REMOTE_HOST` set to the target's name and `MISE_REMOTE_DESTINATION` to its `[user@]host`, and the first line it prints is the password.
+"""#
+            arg <COMMAND>
         }
         flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
             arg <TAG>
@@ -2166,10 +2670,119 @@ Needs exactly one of `--github-relay-repo` or `--github-relay-all-repos`.
         }
         flag "-h --help" help="Print help" action=help builtin=#true
         arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+        cmd status help="Check inventory hosts without changing them" effect=read {
+            long_help #"""
+Check inventory hosts without changing them
+
+For each host in `[bootstrap.remote.hosts]`, shows whether it answers over
+SSH, its mise version next to this one, the record of its last successful
+bootstrap (source commit, age, and who applied it), and whether it has
+drifted from the config: a `mise bootstrap plan` taken on the host, with
+the number of pending changes per resource kind.
+
+Like `mise bootstrap remote`, it uploads the source and stages mise in a
+temporary directory on each host, then removes them. It never asks for a
+password: SSH runs in batch mode, and resources only root can inspect show
+`unknown (needs sudo)` unless `sudo -n` works on the host. Hosts are
+checked in parallel, up to `--jobs` at a time.
+
+Selects hosts by name, `--tag`, or `--all`; with none of them, every
+inventory host. Exits with status 1 when a host is unreachable, cannot be
+checked, or has pending changes, unless `--no-fail` is given. A host with
+only unknown resources does not fail.
+
+The plan covers what `mise bootstrap plan` covers; dotfiles, tools, and the
+other parts it does not plan are not checked for drift.
+"""#
+            flag --all help="Select every inventory host (the default when no host or tag is given)"
+            flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
+                arg <TAG>
+            }
+            flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+                arg <SECONDS>
+            }
+            flag "-j --jobs" help="How many hosts to check at once" default="4" {
+                arg <N>
+            }
+            flag --timeout help="Give up on a host after this many seconds, counted from connecting" default="600" {
+                arg <SECONDS>
+            }
+            flag "-J --json" help="Output in JSON format"
+            flag --no-fail help="Exit 0 even when a host is unreachable or has drifted"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+            example "mise bootstrap remote status" help="Check every inventory host"
+            example "mise bootstrap remote status --tag mac-ci" help="Check the hosts tagged mac-ci"
+            example "mise bootstrap remote status mac2 --json" help="Print one host's status as JSON"
+        }
+        cmd exec help="Run one command on inventory hosts over SSH" {
+            long_help #"""
+Run one command on inventory hosts over SSH
+
+Selects hosts from `[bootstrap.remote.hosts]` the same way
+`mise bootstrap remote` does (by name, `--tag`, or `--all`, plus any
+`--host` destination) and connects with the same SSH settings: the host's
+user, port, identity file, and `ssh_options`. Nothing is uploaded and mise is
+not needed on the host.
+
+Each word after `--` reaches the remote shell quoted, so arguments arrive as
+given; pipes or redirection need an explicit `sh -c '...'`. Stdin is
+forwarded, so a secret can be piped in without appearing in the command.
+
+Hosts run one after another unless `--parallel` is given. With more than
+one host, each output line starts with the host's name (except with `-t`,
+where output goes straight to the terminal), piped stdin is sent to every
+host, and a summary lists each host's exit status. With one host, mise exits
+with the command's status.
+
+`exec` is a subcommand name, so `mise bootstrap remote exec` never
+bootstraps an inventory host named `exec`.
+"""#
+            flag --all help="Select every inventory host"
+            flag --tag help="Select configured hosts with this tag; repeat to match any tag" var=#true {
+                arg <TAG>
+            }
+            flag --host help="SSH destination that is not in the inventory (`[user@]host`); repeat for more" var=#true {
+                arg "<[USER@]HOST>"
+            }
+            flag --sudo help="Run the command with `sudo` on each host"
+            flag "-t --tty" help="Allocate a terminal on the host, for prompts such as sudo's password" conflicts=--parallel {
+                long_help #"""
+Allocate a terminal on the host, for prompts such as sudo's password
+
+Output is not prefixed with host names, since a prompt needs the terminal as it is. Only takes effect when stderr is a terminal.
+"""#
+            }
+            flag --parallel help="Run on every selected host at once instead of one after another"
+            flag --connect-timeout help="SSH connection timeout in seconds" default="10" {
+                arg <SECONDS>
+            }
+            flag "-i --identity-file" help="SSH identity file, overriding the inventory and SSH config" {
+                arg <PATH>
+            }
+            flag --port help="SSH port, overriding the inventory and SSH config" {
+                arg <PORT>
+            }
+            flag --ssh-option help="OpenSSH `-o` option; repeat for multiple options" var=#true {
+                arg <OPTION>
+            }
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[TARGET]…" help="Inventory host names from `[bootstrap.remote.hosts]`" required=#false var=#true
+            arg "<-- COMMAND>…" help="Command and arguments to run on each host, after `--`" var=#true {
+                complete type=command_args
+            }
+            example "mise bootstrap remote exec mac1 -- uptime" help="Run a command on one inventory host"
+            example "mise bootstrap remote exec --tag mac-ci --sudo -- launchctl print system/dev.mise.ci.actions-runner" help="Inspect a LaunchDaemon on every host tagged mac-ci"
+            example "mise bootstrap remote exec mac1 --sudo -t -- softwareupdate --install --all" help="Allocate a terminal so sudo can ask for a password"
+            example "gh auth token | mise bootstrap remote exec mac1 -- sh -c 'umask 077; rm -f ~/.runner-token; cat > ~/.runner-token'" help="Pipe a secret to the host without putting it in the command"
+            example "mise bootstrap remote exec --all --parallel -- sw_vers -productVersion" help="Run on every inventory host at once"
+            complete path type=path
+        }
         example "mise bootstrap remote --host devbox --dry-run" help="Preview a run on a host that is not in the inventory"
         example "mise bootstrap remote cache" help="Bootstrap one inventory host"
         example "mise bootstrap remote --tag canary --yes" help="Bootstrap every inventory host tagged canary, without prompts"
         example "mise bootstrap remote --all --fail-fast" help="Bootstrap every inventory host and stop at the first failure"
+        example "mise bootstrap remote --tag ci --ask-sudo-password --parallel 4 --max-failures 2" help="Ask each host's sudo password up front, then run four hosts at a time"
         example "mise bootstrap remote --host ubuntu@cache.example.com -i ~/.ssh/mise-cache --install-mise" help="Leave mise installed on the host after the run"
         example "mise bootstrap remote --host devbox --github-relay-read-only --github-relay-repo example/setup" help="Let the host read one private GitHub repository during the run"
         complete path type=path
@@ -2264,6 +2877,7 @@ that only one platform has, see `mise bootstrap linux systemd-units` and
         cmd apply help="Apply the service state declared in `[bootstrap.services]`" effect=destructive {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd remove help="Uninstall a user-scope service" effect=destructive {
@@ -2294,6 +2908,66 @@ also removes one that [bootstrap.linux.systemd.units] or
         example "mise bootstrap services apply --dry-run" help="Show what would change"
         example "mise bootstrap services remove mise-history" help="Uninstall a user service"
     }
+    cmd settings subcommand_required=#true help="[experimental] Apply `[bootstrap.settings]` through bootstrap settings plugins" effect=read {
+        long_help #"""
+[experimental] Apply `[bootstrap.settings]` through bootstrap settings plugins
+
+A bootstrap settings plugin reads and writes the settings of one program or
+desktop, such as a Linux distro's appearance settings. mise compares the
+values in `[bootstrap.settings.<plugin>]` with the values the plugin reports
+and asks it to write only the ones that differ.
+See https://mise.jdx.dev/bootstrap/settings-plugins.html
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd apply help="Write the settings that differ from `[bootstrap.settings]`" effect=write {
+            long_help #"""
+Write the settings that differ from `[bootstrap.settings]`
+
+It does not ask for confirmation.
+"""#
+            flag "-n --dry-run" help="Show which settings would change without changing them"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[PLUGIN]…" help="Plugins whose sections to apply; all of them by default" required=#false var=#true
+        }
+        cmd status help="Show each setting in `[bootstrap.settings]` and its current value" effect=read {
+            flag --missing help="Exit with status 1 if a setting differs from the config or its plugin cannot run"
+            flag "-J --json" help="Output in JSON format"
+            flag "-h --help" help="Print help" action=help builtin=#true
+            arg "[PLUGIN]…" help="Plugins whose sections to show; all of them by default" required=#false var=#true
+        }
+    }
+    cmd ssh subcommand_required=#true help="Manage SSH trust from `[bootstrap.ssh]`" effect=read {
+        long_help #"""
+Manage SSH trust from `[bootstrap.ssh]`
+
+`[bootstrap.ssh.authorized_keys.<user>]` sets the public keys that may log
+in as a user, in `~<user>/.ssh/authorized_keys`. `mode = "ensure"` adds the
+declared keys and keeps the others; `mode = "exact"` removes every key the
+config does not declare, after saving the old file next to it.
+`[bootstrap.ssh.config]` keeps `Host` entries in a marked region of your
+`~/.ssh/config` and leaves the rest of the file alone.
+
+Over SSH, or under sudo, an exact entry for the user you log in as is
+refused when none of its keys is authorized now (or, when sshd exposes it,
+when the key this session used is not declared), since applying it could
+lock you out. `--force` applies it anyway.
+"""#
+        flag "-h --help" help="Print help" action=help builtin=#true
+        cmd apply help="Write the configured authorized keys and ~/.ssh/config Host entries" effect=destructive {
+            flag "-n --dry-run" help="Show what would change without changing anything"
+            flag "-y --yes" help="Skip the confirmation prompt"
+            flag --force help="Apply an exact authorized_keys entry even when it could lock you out"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        cmd status help="Show the state of the configured authorized keys and ~/.ssh/config Host entries" effect=read {
+            flag "-J --json" help="Output in JSON format"
+            flag --missing help="Exit with status 1 if any entry differs from the config (all are still listed)"
+            flag "-h --help" help="Print help" action=help builtin=#true
+        }
+        example "mise bootstrap ssh status --missing" help="Exit with status 1 if any SSH entry differs from the config"
+        example "mise bootstrap ssh apply --dry-run" help="Show the changes, including every key an exact entry removes"
+        example "mise bootstrap ssh apply --yes" help="Apply without a prompt"
+    }
     cmd status help="Show the state of every configured bootstrap part" effect=read {
         alias ls
         long_help #"""
@@ -2301,20 +2975,38 @@ Show the state of every configured bootstrap part
 
 Lists secret inputs, packages, accounts, files and directories, services,
 the firewall, Compose projects, repositories, dotfiles, shell activation,
-macOS defaults, LaunchAgents, systemd user units, the login shell, `[tools]`,
-and the system dependencies of those tools, without changing anything.
+macOS defaults, LaunchAgents and LaunchDaemons, systemd user units, the
+login shell, `[tools]`, and the system dependencies of those tools, without
+changing anything.
 Checking dotfiles can render trusted templates, which may run `exec()`.
+`[bootstrap.settings]` is not checked yet: use `mise bootstrap settings status`.
 
 `--missing` exits with status 1 if anything differs from the config; it
 still lists every entry.
 """#
         flag "-J --json" help="Output in JSON format"
+        flag --last-applied help="Show only the record of the last successful `mise bootstrap` apply" {
+            long_help #"""
+Show only the record of the last successful `mise bootstrap` apply
+
+Every apply that finishes without an error records the mise version,
+time, user, config environments, a hash of the loaded config files, the
+source commit for a `mise bootstrap remote` run, and resource counts per
+kind. The record is kept in `/var/db/mise/bootstrap/last-applied.json`
+(macOS) or `/var/lib/mise/bootstrap/last-applied.json` (Linux) when mise
+can write there without a password prompt, and in
+`$MISE_STATE_DIR/bootstrap/last-applied.json` otherwise; the newer is
+shown. With `--json`, prints `null` when there is none. No bootstrap
+configuration is read or checked.
+"""#
+        }
         flag --missing help="Exit with status 1 if anything differs from the config (all entries are still listed)"
         flag --prompt-secrets help="Prompt securely for missing bootstrap secret inputs"
         flag "-h --help" help="Print help" action=help builtin=#true
         example "mise bootstrap status" help="List every configured part and its state"
         example "mise bootstrap status --missing" help="Exit with status 1 if anything differs from the config"
         example "mise bootstrap status --json" help="Print the state as JSON"
+        example "mise bootstrap status --last-applied" help="Show only when bootstrap last applied, by whom, and what it changed"
     }
     cmd systemd hide=#true subcommand_required=#true help="Manage systemd user units (use `mise bootstrap linux systemd-units`)" effect=read {
         long_help #"""
@@ -2326,6 +3018,7 @@ This older spelling keeps working.
         cmd apply hide=#true help="Install and start the configured systemd user units" effect=write {
             flag "-n --dry-run" help="Show what would change without changing anything"
             flag "-y --yes" help="Skip the confirmation prompt"
+            flag --force-restart help="Skip `restart_when` checks: restart services that need it without waiting"
             flag "-h --help" help="Print help" action=help builtin=#true
         }
         cmd status hide=#true help="Show the state of the configured systemd user units" effect=read {
@@ -2949,6 +3642,12 @@ pitchfork must be available. State is kept when mise cannot confirm that the dae
         arg <DATA>
         arg "[LEGACY_DATABASE]" help="Database name, as configurations generated before `--context` passed it." required=#false
     }
+    cmd __container hide=#true help="Runs a container daemon on Windows, where its `run` cannot be a shell script." {
+        flag --context help="The container to run, as JSON." required=#true {
+            arg <CONTEXT>
+        }
+        flag "-h --help" help="Print help" action=help builtin=#true
+    }
     example "mise daemons start" help="Start the default group, or every project daemon"
     example "mise daemons logs api -n 50" help="Show the last 50 lines of api's output"
     example "mise daemons stop" help="Stop every registered project daemon"
@@ -3155,6 +3854,22 @@ Use exclusions for logs, caches, databases, and session state. For files you wan
         arg <GLOB> help="A glob such as `~/.config/hypr/plugins/**`"
         example "mise dot exclude '~/.codex/sessions/**'" help="Never save Codex session logs"
     }
+    cmd files help="List a directory's files and whether each one is tracked" effect=read {
+        long_help #"""
+List a directory's files and whether each one is tracked
+
+Shows each file and subdirectory with its tracking state: `tracked` (with the entry that covers it), `excluded` (with the rule that leaves it out), `omitted` (covered, but a capture skips it, such as a credential-like file), or `untracked`. A subdirectory shows how many tracked files it holds, and is `partial` when it is not tracked itself, or is excluded, but holds tracked files. A path kept in local-only history is one `local` row, listed in full by `mise dot --local files PATH`. `--tracked` and `--untracked` split the rows: `partial` and `local` rows are listed by `--tracked`. Relative paths are read from the current directory.
+"""#
+        flag "-r --recursive" help="List files in subdirectories too, instead of one row per subdirectory"
+        flag --tracked help="Only show what is tracked"
+        flag --untracked help="Only show what holds nothing tracked"
+        flag "-J --json" help="Output in JSON format"
+        flag "-h --help" help="Print help" action=help builtin=#true
+        arg "[PATH]" help="The directory or file to list; defaults to the current directory" required=#false
+        example "mise dot files" help="Show what is tracked in the current directory"
+        example "mise dot files ~/.config/hypr" help="Show what is tracked in ~/.config/hypr"
+        example "mise dot files -r --untracked ~/.config/nvim" help="List every file under ~/.config/nvim that history does not save"
+    }
     cmd history help="Browse saved versions of your tracked files" effect=read {
         long_help #"""
 Browse saved versions of your tracked files
@@ -3324,7 +4039,7 @@ See https://mise.jdx.dev/dotfiles/sync.html
             long_help #"""
 Connect an origin repository
 
-Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise shows the sync mode and the tracked files before you confirm, then runs the first sync. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
+Use a private repository: every saved checkpoint is shared, including those saved before you connect. mise prints the sync mode and the tracked files, then connects and runs the first sync: it fetches in every mode, and pushes your saved checkpoints unless the mode is `fetch-only`. It never replaces a repository that has unrelated history, and it refuses to push older plaintext versions of files you now encrypt. The connection is written to `[history.origin]` in `config.local.toml` next to your global config, so it stays on this machine.
 
 The origin holds tracked-file history, not a checkout of your global config: connect a repository of its own, or a separate branch (`--branch`) of the one you adopt as global config with `mise bootstrap --adopt`.
 """#
@@ -3340,15 +4055,15 @@ Reconnecting a repository this machine already follows keeps that connection's b
                 long_help #"""
 How to sync with the repository: sync, fetch-only, or manual
 
-`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no automatic network calls: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
+`sync` pushes saved checkpoints and applies incoming changes automatically. `fetch-only` fetches automatically and never pushes. `manual` makes no network calls after the first sync that connecting runs: `mise dot sync` pushes and fetches, and `mise dot pull` applies, only when you run them; local history is still saved automatically. When omitted, mise prompts; with `--yes`, it uses the `history.sync` setting.
 """#
                 arg <MODE>
             }
-            flag "-y --yes" help="Skip the confirmation prompt"
+            flag "-y --yes" help="Skip the sync mode prompt and use the `history.sync` setting"
             flag "-h --help" help="Print help" action=help builtin=#true
             arg <URL> help="The repository URL (any Git URL; use a private repository)"
             example "mise dot origin set https://github.com/you/dotfiles.git" help="Connect and choose a sync mode at the prompt"
-            example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect without automatic network activity"
+            example "mise dot origin set git@github.com:you/dotfiles.git --sync manual" help="Connect, then sync only when you run `mise dot sync`"
         }
         example "mise dot origin" help="Show the connected repository"
         example "mise dot origin set git@github.com:you/dotfiles.git" help="Connect a repository"
@@ -3376,7 +4091,7 @@ Write fetched changes from other machines to tracked files
 
 Writes the changes that the last `mise dot sync` fetched from your other machines. (`mise dot apply` deploys your own `[dotfiles]` entries; `pull` writes what other machines pushed.) `pull` restores tracked paths, including tracked symlinks, but never deploys `copy`, `symlink`, or `template` entries: when a tracked file is the source of one, `pull` updates the source, and `mise dot apply` then writes the target your application reads. mise saves a checkpoint first, so `mise dot undo` reverses the whole pull, and runs the matching `[history.reload]` commands after writing.
 
-A pull applies every incoming change together, including config files and the files they reference; it does not take paths. Nothing is written if an incoming config file does not parse, a file has unsaved local edits, your own checkout has staged Git changes, or a file changed on both sides. A file that changed on both sides is a conflict: compare the two versions with `mise dot conflicts`, then resolve it with `--take-remote` or `--keep-local`, or resolve every conflict with `--take-remote-all` or `--keep-local-all`. While any conflict remains, pushing and applying stop for all tracked files; local history and fetching continue.
+A pull applies every incoming change together, including config files and the files they reference; it does not take paths. The path given to `--take-remote` or `--keep-local` says which conflict to decide, not which files to write: once no conflict is left undecided, the same command writes every incoming change. Add `--dry-run` to see them first. Nothing is written if an incoming config file does not parse, a file has unsaved local edits, your own checkout has staged Git changes, or a file changed on both sides. A file that changed on both sides is a conflict: compare the two versions with `mise dot conflicts`, then resolve it with `--take-remote` or `--keep-local`, or resolve every conflict with `--take-remote-all` or `--keep-local-all`. While any conflict remains, pushing and applying stop for all tracked files; local history and fetching continue.
 
 In `sync` mode the watcher pulls on its own when there are no conflicts. When incoming config declares more tracked files, their versions from the origin are written in the same pull.
 """#
@@ -3521,7 +4236,7 @@ The watcher does this on its own in `sync` and `fetch-only` mode (the `history.s
         long_help #"""
 Track a file or directory in place
 
-Adds a `[dotfiles]` entry with `mode = "track"` to your global config: the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
+Adds a `[dotfiles]` entry with `mode = "track"` to your global config (or to the `write_targets.dotfiles` file when that setting is set): the file stays where it is, nothing is copied or linked, and mise saves a checkpoint of it right away. While the watcher service runs, later edits are saved automatically; without it, `mise dot save` saves them. Use `--dry-run` to see what a large directory would add before tracking it.
 
 `--os` and `--profile` declare a variant: machines that match the platform or config environment keep their own version of the file, so a Mac and a Linux machine can have different contents at the same path. `--machine` gives every machine its own version instead, for files such as a monitor layout that should never be applied on another machine.
 
@@ -3541,7 +4256,7 @@ See https://mise.jdx.dev/dotfiles/history.html
         flag "-y --yes" help="Accepted for compatibility; track no longer asks to confirm the paths"
         flag "-n --dry-run" help="Show what each path expands to (files, size, what is left out) without tracking it"
         flag "-h --help" help="Print help" action=help builtin=#true
-        arg <PATH>… help="Paths to track (absolute or starting with ~/)" var=#true
+        arg <PATH>… help="Paths to track (a relative path starts from the current directory)" var=#true
         example "mise dot track ~/.zshrc ~/.config/hypr" help="Track a file and a directory"
         example "mise dot track --dry-run ~/.codex" help="Show what tracking a directory would save"
         example "mise dot track ~/.zshrc --os macos" help="Keep a separate version for macOS machines"
@@ -3711,7 +4426,13 @@ JSON, dotenv, and shell output contain actual variable values, including secrets
 Tools you pass as TOOL@VERSION arguments are installed first if they are missing;
 missing tools from the config are reported, not installed.
 """#
-    flag "-D --dotenv" help="Output in dotenv format" overrides=--shell
+    flag "-D --dotenv" help="Output in dotenv format" overrides=--shell {
+        long_help #"""
+Output in dotenv format
+
+Values are quoted and escaped where needed so mise reads them back unchanged. Tools that do not interpret quotes, such as Docker `--env-file`, receive them literally.
+"""#
+    }
     flag "-J --json" help="Output in JSON format" overrides=--shell
     flag "-s --shell" help="Shell type to generate environment variables for" overrides=--json {
         arg <SHELL> {
@@ -3759,6 +4480,12 @@ Put the command after `--`, or pass a shell command string with `-c`. Missing
 tools are installed first unless the `exec_auto_install` or `auto_install`
 setting is off; when you name tools, only those are installed. The --allow-* and
 --deny-* flags sandbox the command; see https://mise.jdx.dev/sandboxing.html.
+
+By default, `PATH` entries that come before mise's shims directory stay ahead of mise's
+tool directories in the command's environment. `mise exec -- node` looks the
+program up with mise's tools first, but a child that searches `PATH` itself,
+such as `/usr/bin/env node` or a `-c` command, finds those entries first. Set
+`activate_aggressive` to put mise's tool directories first for that run.
 """#
     flag "-c --command" help="Command string to run through a shell (supports pipes and redirection)" conflicts=COMMAND {
         arg <COMMAND>
@@ -3789,10 +4516,27 @@ https://mise.jdx.dev/sandboxing.html#access-to-particular-hosts
 """#
         arg <HOST>
     }
+    flag --allow-connect-port help="Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)" var=#true {
+        long_help #"""
+Allow outbound TCP connections to PORT on any IP address (Linux 6.7 or later)
+
+Blocks TCP connections to other ports and creation of other IP sockets.
+Repeat to allow multiple ports. Conflicts with --deny-net and --deny-all.
+"""#
+        arg <PORT>
+    }
     flag --allow-read help="Allow reads from PATH (implies --deny-read for everything else)" var=#true {
         arg <PATH>
     }
     flag --allow-write help="Allow writes to PATH (implies --deny-write for everything else)" var=#true {
+        arg <PATH>
+    }
+    flag --allow-unix help="Allow connections to the Unix socket at PATH, or to every socket under it if PATH is a directory (implies --deny-unix for every other socket)" var=#true {
+        long_help #"""
+Allow connections to the Unix socket at PATH, or to every socket under it if PATH is a directory (implies --deny-unix for every other socket)
+
+Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only.
+"""#
         arg <PATH>
     }
     flag --deny-all help="Block reads, writes, network, and env vars"
@@ -3807,6 +4551,7 @@ SystemRoot and TEMP.
     flag --deny-net help="Block all network access"
     flag --deny-read help="Block filesystem reads (system libs and tool dirs still accessible)"
     flag --deny-write help="Block filesystem writes except temporary and device paths (/tmp, /dev)"
+    flag --deny-unix help="Block connections to Unix sockets outside the sandbox (Linux 7.1 or later)"
     flag --fresh-env help="Bypass the environment cache and recompute the environment"
     flag --no-deps help="Skip automatic dependency preparation"
     flag --raw help="Connect install commands directly to the terminal; implies --jobs=1" overrides=--jobs
@@ -4693,15 +5438,15 @@ cmd local hide=#true help="Set or show local tool versions (deprecated; use `mis
 Set or show local tool versions (deprecated; use `mise use`)
 
 Writes `mise.toml` in the current directory, or an existing `.tool-versions`
-there when there is no `mise.toml`. Set MISE_USE_TOML=0 to create
+there when there is no `mise.toml`. The deprecated MISE_USE_TOML=0 creates
 `.tool-versions` instead. Use `mise global` for the global config.
 """#
     flag "-p --parent" help="Use the nearest `mise.toml` in this or a parent directory" {
         long_help #"""
 Use the nearest `mise.toml` in this or a parent directory
 
-By default, only the current directory is used. With MISE_USE_TOML=0, a
-`.tool-versions` file also counts.
+By default, only the current directory is used. With the deprecated
+MISE_USE_TOML=0, a `.tool-versions` file also counts.
 """#
     }
     flag --fuzzy help="Save the version as written, such as `24`" overrides=--pin {
@@ -4761,7 +5506,17 @@ Values below 1 are treated as 1.
 """#
         arg <JOBS>
     }
-    flag "-n --dry-run" help="Show what would change, without writing anything"
+    flag "-n --dry-run" help="Show what would change, without writing anything" {
+        long_help #"""
+Show what would change, without writing anything
+
+Resolves every tool on every platform as `mise lock` would, then lists
+each platform entry as a new entry, a version change, a new platform,
+the fields it would fill or change (such as a missing checksum), or
+unchanged. Like `mise lock`, it may download artifacts to compute
+checksums.
+"""#
+    }
     flag "-p --platform" help="Platforms to lock, comma-separated, such as `linux-x64,macos-arm64`" var=#true {
         long_help #"""
 Platforms to lock, comma-separated, such as `linux-x64,macos-arm64`
@@ -4820,8 +5575,8 @@ Upgrade lockfiles to the latest format
 mise keeps an existing lockfile at its format version during normal updates,
 so collaborators on an older mise can still read it. This flag rewrites it in
 the newest format, which adds request bindings, dependency-graph sidecars,
-and packslip repository IDs. It processes every configured tool and cannot be
-combined with tool arguments. See
+packslip repository IDs, and npm source repositories. It processes every
+configured tool and cannot be combined with tool arguments. See
 https://mise.jdx.dev/dev-tools/mise-lock-reference.html#format-versions.
 """#
     }
@@ -4839,6 +5594,26 @@ Paths are relative to the current directory when they are inside it,
 and absolute otherwise, such as the sidecars of a symlinked lockfile.
 Combine with `--json` for machine-readable output, or with `--local`
 and `--global` to choose the lockfiles.
+"""#
+    }
+    flag --check help="Check that the lockfile is up to date, without changing it" {
+        long_help #"""
+Check that the lockfile is up to date, without changing it
+
+Reads each lockfile in scope and fails, listing each problem, when a
+locked install (`mise install --locked`) would reject it: a configured
+tool or tool stub whose request no longer matches a locked version, a
+platform entry without the URL or checksum the install needs, or a
+dependency graph that is missing, was edited, or does not describe the
+locked package. It checks the platforms `mise lock` would lock (see
+`--platform`) and the scopes `locked_scopes` enforces. It runs offline
+and writes nothing: remote task includes are skipped, and a remote
+config include is read from its cache, failing when it was never
+fetched. Each platform entry lists the provenance type recorded when
+the lockfile was generated (such as `github-attestations`), `checksum
+only`, or `none`. A locked install may check only the recorded checksum
+(see `locked_verify_provenance`). Combine with `--json` for one object
+per platform entry.
 """#
     }
     flag "-h --help" help="Print help" action=help builtin=#true
@@ -5037,7 +5812,7 @@ It offers:
 - quick fixes that replace an unknown key or task name with the suggested one, and rewrite a deprecated key to its replacement when the schema names one
 - formatting, as `mise fmt` does
 - semantic tokens, which color task, tool and env var names, env directives, deprecated keys and the `{{ }}` and `{% %}` of templates
-- for tasks: completion of task names in `depends`, `depends_post`, `wait_for` and `run = [{ task = "..." }]` (and of templates in `extends`), hover with the task's description and command, go to definition, find references, and rename together with every reference in the file
+- for tasks: completion of task names in `depends`, `depends_post`, `wait_for` and the `{ task = "..." }` and `{ tasks = [...] }` entries of `run` and `run_windows` (and of templates in `extends`), hover with the task's description and command, go to definition, find references, and rename together with every reference in the file
 
 Tasks come from the open file, the configs in the directories above it and the TOML files their `[task_config] includes` name.
 
@@ -5045,9 +5820,9 @@ A client that runs another TOML server beside this one can switch features off w
 
 The server only parses a config. It never renders templates or runs anything, so opening an untrusted file is safe.
 
-A mise that predates this command runs a task named `lsp` instead, so a client that needs to know whether the command exists can check that `mise help lsp` prints `Usage: mise lsp`.
+A client that needs to know whether the installed mise has this command can check that `mise help lsp` prints `Usage: mise lsp`.
 
-See https://mise.jdx.dev/ide-integration.html for editor configuration.
+See https://mise.jdx.dev/lsp.html for editor configuration.
 """#
     flag "-h --help" help="Print help" action=help builtin=#true
     example "mise lsp" help="Start the server; an editor's LSP configuration runs this command"
@@ -5543,7 +6318,7 @@ Pass a name that the registry or a `[plugins]` entry knows, a name and a
 URL, or only a URL. With only a URL, the plugin is named after the
 repository without an `asdf-`, `mise-`, or `vfox-` prefix. Pass several names
 to install several plugins. Prefix a name with `vfox:`, `vfox-backend:`,
-`package:`, or `asdf:` to choose the plugin type.
+`package:`, `bootstrap-settings:`, or `asdf:` to choose the plugin type.
 
 A Git URL may end in `#ref` to select a plugin commit, tag, or branch. This
 selects the plugin code, separately from the tool version `mise use` installs.
@@ -5597,6 +6372,12 @@ directory. This does not install a tool version.
         long_help #"""
 List installed plugins
 
+Plugins installed for every user in a system plugins directory, such as
+`/usr/share/mise/plugins`, are listed after your own and marked `(system)`.
+A package manager or the machine's admin owns them, so `--outdated` skips
+them and `mise plugins update`/`uninstall` leave them alone. A system plugin
+that one of your plugins overrides is marked as overridden.
+
 Use `--core` to list the core tools built into mise instead, or
 `--core --user` for both. `--outdated` checks each plugin's Git remote for
 newer plugin code; it does not compare tool versions. Use `mise ls` for
@@ -5630,9 +6411,8 @@ List registry tools that have an asdf or vfox plugin backend
 
 Each line is a registry shorthand that lists an asdf or vfox plugin among its
 backends; mise may still install the tool through another backend first. `*`
-marks plugins you have installed. Entries from the `shorthands_file` setting
-are listed too. Use `mise registry` to list every registry tool and its
-backends in order.
+marks plugins you have installed. Use `mise registry` to list every registry
+tool and its backends in order.
 """#
         flag "-u --urls" help="Show the plugin source for each shorthand, e.g. vfox:jdx/vfox-poetry"
         flag --only-names help="Only show the name of each plugin, without the `*` marking installed plugins"
@@ -5645,9 +6425,10 @@ backends in order.
 Remove an installed plugin
 
 Installed tool versions are kept unless you pass `--purge`, which also
-removes a tool plugin's installs, downloads, and cache. `--purge` does not
-remove the tools of a backend plugin (`<plugin>:<tool>`); uninstall those
-first with `mise uninstall --all <plugin>:<tool>`.
+removes the plugin's installs, downloads, and cache. For a backend plugin,
+`--purge` removes those of every `<plugin>:<tool>` tool that is installed or
+configured. It skips a tool whose directory another tool also uses, with a
+warning.
 """#
         flag "-a --all" help="Remove all plugins" conflicts=PLUGIN
         flag "-p --purge" help="Also remove a tool plugin's installs, downloads, and cache"
@@ -5663,7 +6444,9 @@ Update installed plugins
 
 With no names, updates every installed plugin. This updates the plugin code,
 not the tool versions it manages. Linked local plugins are skipped; plugins
-installed from an archive cannot be updated with Git.
+installed from an archive cannot be updated with Git. A system plugin, such
+as one in `/usr/share/mise/plugins`, is skipped with a warning: update it
+with the package or admin that installed it.
 """#
         flag "-j --jobs" help="Number of plugins to update in parallel (default: the `jobs` setting)" {
             arg <JOBS>
@@ -5790,11 +6573,18 @@ deleted. Versions that a running process was started from are kept, so a
 long-running program keeps its files.
 
 It also forgets tracked, trusted, and ignored config files that no longer
-exist. Pass `--tools` or `--configs` to do only one of the two. List the
+exist; without it, mise forgets a missing tracked file a week after its last
+use, and one unused for `prune.forget_unused_after`. Pass `--tools` or `--configs` to do only one of the two. List the
 versions it would delete with `mise ls --prunable`.
+
+Versions in the system installs directory (see `mise install --system`) are
+left alone unless you pass `--system`, which prunes that directory instead of
+your own. mise only knows the config files your user has loaded, so preview
+with `--dry-run` first: another user's project may need a version that none
+of them names.
 """#
     flag "-n --dry-run" help="Show what would change without changing anything"
-    flag --configs help="Only forget tracked, trusted, and ignored config files that no longer exist"
+    flag --configs help="Only forget tracked, trusted, and ignored config files that no longer exist" conflicts=--system
     flag --dry-run-code help="Like --dry-run, but exit with code 1 if there are tools to prune" {
         long_help #"""
 Like --dry-run, but exit with code 1 if there are tools to prune
@@ -5803,6 +6593,13 @@ Use it in scripts that check whether tools need pruning.
 """#
     }
     flag --monorepo help="Placeholder for future monorepo pruning; `mise prune --monorepo` is not implemented yet." hide=#true
+    flag --system help="Delete unused versions from the system installs directory instead of your own" {
+        long_help #"""
+Delete unused versions from the system installs directory instead of your own
+
+A version is kept when a config file your user has loaded, such as the system config, still selects it, or when a process you can inspect runs from it. Config files of other users are not known. mise uses `sudo` when it cannot write to the directory. Implies `--tools`.
+"""#
+    }
     flag --tools help="Only delete unused tool versions"
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[INSTALLED_TOOL]…" help="Prune only these tools" required=#false var=#true
@@ -5812,6 +6609,7 @@ mise node@20.0.0 is prunable: node is required at 20.19.5 by ~/src/app/mise.toml
 mise node@20.0.0 [dryrun]  remove ~/.local/share/mise/installs/node/20.0.0, ~/.cache/mise/node/20.0.0
 """# help="Preview what would be deleted and why"
     example "mise prune --tools node" help="Delete unused node versions only"
+    example "mise prune --system --dry-run" help="Preview unused versions in the system installs directory"
 }
 cmd __publish-system-install hide=#true help="[internal] publish a staged system installation as root" effect=destructive {
     long_help #"""
@@ -5936,7 +6734,13 @@ Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 """#
         arg <REV>
     }
-    flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected
+    flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected {
+        long_help #"""
+Print the affected projects and tasks as JSON without running tasks
+
+Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
+"""#
+    }
     flag --affected-uncommitted help="Count staged and unstaged changes to tracked files" requires=--affected {
         long_help #"""
 Count staged and unstaged changes to tracked files
@@ -5955,7 +6759,9 @@ Combines with the other source flags. Alone, ignores committed changes. Needs th
         long_help #"""
 Run the tasks at another git revision, in a temporary worktree
 
-Checks REV out into a detached `git worktree` under mise's temporary directory, with its submodules, and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+
+REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
 The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
 """#
@@ -5970,6 +6776,30 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
         arg <CMD>
     }
     flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
+    flag --global help="Open the task picker with only the global tasks" {
+        long_help #"""
+Open the task picker with only the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+"""#
+        conflicts "--affected" "--tag" "--no-global"
+    }
+    flag --no-global help="Open the task picker without the global tasks" {
+        long_help #"""
+Open the task picker without the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
+"""#
+        conflicts "--affected" "--tag" "--global"
+    }
+    flag --multi help="Open the task picker as a checklist and run every task you check" {
+        long_help #"""
+Open the task picker as a checklist and run every task you check
+
+Space checks a task, `/` filters, and Enter runs the checked tasks as if they were named with `:::`. Needs an interactive terminal. Combine with `--all` to list the tasks from every project in the monorepo.
+"""#
+        conflicts "--affected" "--tag"
+    }
     flag "-c --continue-on-error" help="Continue running tasks even if one fails"
     flag "-C --cd" help="Change to this directory before running the tasks" {
         arg <DIR>
@@ -6065,6 +6895,9 @@ Per-host filtering does not work: Linux and macOS exit with an error, and Window
     flag --allow-write help="Allow writes to a specific path (implies `--deny-write` for everything else)" var=#true {
         arg <PATH>
     }
+    flag --allow-unix help="Allow connections to the Unix socket at a specific path, or to every socket under it if PATH is a directory (implies `--deny-unix` for every other socket). Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only." var=#true {
+        arg <PATH>
+    }
     flag --deny-all help="Block reads, writes, network, and env vars"
     flag --deny-env help="Block env var inheritance except PATH, HOME, USER, SHELL, TERM, COLORTERM, and LANG" {
         long_help #"""
@@ -6076,6 +6909,7 @@ On Windows it also keeps the variables programs need to start, such as `SystemRo
     flag --deny-net help="Block all network access"
     flag --deny-read help="Block filesystem reads (system libraries and tool directories stay readable)"
     flag --deny-write help="Block filesystem writes except temporary and device paths (/tmp, /dev)"
+    flag --deny-unix help="Block connections to Unix sockets outside the sandbox (Linux 7.1 or later only)"
     flag --fresh-env help="Bypass the environment cache and recompute the environment"
     flag --no-cache help="Do not use the cache for remote tasks" env=MISE_TASK_REMOTE_NO_CACHE
     flag --no-deps help="Do not run `[deps]` providers that have `auto = true` before the tasks"
@@ -6649,6 +7483,9 @@ See https://mise.jdx.dev/bootstrap/github-relay.html
         arg <REPOSITORY_PREVIEW_DIRECTORY>
     }
     flag --global-config-directory hide=#true
+    flag --sudo-askpass help="Internal `SUDO_ASKPASS` helper of `mise bootstrap remote`: print the password the controlling mise serves on this socket" hide=#true {
+        arg <SOCKET>
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[DESTINATION]" help="OpenSSH destination or SSH config alias (required)" required=#false
     arg "[COMMAND]…" help="Command to execute after --; omit for an interactive shell" required=#false double_dash=automatic var=#true {
@@ -6871,7 +7708,7 @@ Manage tasks
 With no subcommand, lists tasks like `mise tasks ls` and accepts the same flags. With a task name, shows that task like `mise tasks info`. To run a task, use `mise run`.
 """#
     flag "-g --global" help="Only show global tasks" {
-        overrides "--local" "--no-global"
+        overrides "--local" "--no-global" "--include-global"
     }
     flag "-J --json" help="Output in JSON format"
     flag "-l --local" help="Deprecated alias for --no-global" {
@@ -6880,14 +7717,23 @@ Deprecated alias for --no-global
 
 Removed in mise 2027.7.0.
 """#
-        overrides "--global" "--no-global"
+        overrides "--global" "--no-global" "--include-global"
     }
     flag --no-global help="Only show non-global tasks" {
-        overrides "--global" "--local"
+        overrides "--global" "--local" "--include-global"
+    }
+    flag --include-global help=#"""
+Show global tasks alongside the project's tasks, even when
+`task.ls_global` is `false`
+"""# {
+        overrides "--global" "--local" "--no-global"
     }
     flag "-x --extended" help="Show all columns"
     flag "-a --all" help="Include tasks from every project in the monorepo, not only the current directory's hierarchy"
     flag --complete help="Display tasks for usage completion" hide=#true
+    flag --complete-word help="The word being completed, so `--complete` offers only the spellings that fit it" hide=#true {
+        arg <WORD>
+    }
     flag --hidden help="Show hidden tasks"
     flag --name-only help="Print only task names, one per line (for fzf and similar tools)" {
         conflicts "--json" "--extended" "--usage"
@@ -7114,13 +7960,13 @@ The path is printed even when the task has no log yet.
         long_help #"""
 List available tasks
 
-Lists tasks from `[tasks]` in your config files and from task directories such as `mise-tasks/`, `.mise-tasks/`, and `.mise/tasks/`, including global tasks in `~/.config/mise/tasks/`. Tasks from parent directories and the global config are included; a project task overrides a global task with the same name. In a monorepo, `--all` also lists tasks from sibling projects.
+Lists tasks from `[tasks]` in your config files and from task directories such as `mise-tasks/`, `.mise-tasks/`, and `.mise/tasks/`, including global tasks in `~/.config/mise/tasks/`. Tasks from parent directories and the global config are included; a project task overrides a global task with the same name. With `task.ls_global = false`, global tasks are listed only when no project task is left to show. In a monorepo, `--all` also lists tasks from sibling projects.
 
 See https://mise.jdx.dev/tasks/task-discovery.html
 """#
         after_long_help "\u{1b}[1m\u{1b}[4mDeprecation:\u{1b}[22m\u{1b}[24m\n\nThe `-l` and `--local` flags are deprecated in favor of `--no-global`. mise warns about\nthem from 2027.1.0 and removes them in 2027.7.0."
         flag "-g --global" help="Only show global tasks" {
-            overrides "--local" "--no-global"
+            overrides "--local" "--no-global" "--include-global"
         }
         flag "-J --json" help="Output in JSON format"
         flag "-l --local" help="Deprecated alias for --no-global" {
@@ -7129,14 +7975,23 @@ Deprecated alias for --no-global
 
 Removed in mise 2027.7.0.
 """#
-            overrides "--global" "--no-global"
+            overrides "--global" "--no-global" "--include-global"
         }
         flag --no-global help="Only show non-global tasks" {
-            overrides "--global" "--local"
+            overrides "--global" "--local" "--include-global"
+        }
+        flag --include-global help=#"""
+Show global tasks alongside the project's tasks, even when
+`task.ls_global` is `false`
+"""# {
+            overrides "--global" "--local" "--no-global"
         }
         flag "-x --extended" help="Show all columns"
         flag "-a --all" help="Include tasks from every project in the monorepo, not only the current directory's hierarchy"
         flag --complete help="Display tasks for usage completion" hide=#true
+        flag --complete-word help="The word being completed, so `--complete` offers only the spellings that fit it" hide=#true {
+            arg <WORD>
+        }
         flag --hidden help="Show hidden tasks"
         flag --name-only help="Print only task names, one per line (for fzf and similar tools)" {
             conflicts "--json" "--extended" "--usage"
@@ -7211,7 +8066,13 @@ Defaults to `MISE_AFFECTED_HEAD`, CI metadata, or `HEAD`.
 """#
             arg <REV>
         }
-        flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected
+        flag --affected-json help="Print the affected projects and tasks as JSON without running tasks" conflicts=--affected-explain requires=--affected {
+            long_help #"""
+Print the affected projects and tasks as JSON without running tasks
+
+Each task lists its `dependencies`: the tasks it also runs through `depends` and `depends_post`, transitively, with their projects.
+"""#
+        }
         flag --affected-uncommitted help="Count staged and unstaged changes to tracked files" requires=--affected {
             long_help #"""
 Count staged and unstaged changes to tracked files
@@ -7230,7 +8091,9 @@ Combines with the other source flags. Alone, ignores committed changes. Needs th
             long_help #"""
 Run the tasks at another git revision, in a temporary worktree
 
-Checks REV out into a detached `git worktree` under mise's temporary directory, with its submodules, and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+Checks REV out into a detached `git worktree` under mise's state directory and runs the tasks there with that revision's own config and tasks. The worktree is removed afterwards, also when a task fails or is interrupted. Ignored files such as build caches are not there; use `--at-setup` to prepare them.
+
+REV's submodules are initialized only when the directory mise runs from, or one above it in the repository, is trusted in the main checkout, or a config REV has there is, such as a `conf.d` folder, since their URLs are REV's to choose. In paranoid mode they are not initialized, not even for config trusted by `trusted_config_paths`.
 
 The config at REV is trusted only if the repository's main checkout is; it is never trusted on its own, by a prompt, or by `--yes`.
 """#
@@ -7245,6 +8108,30 @@ It runs in the worktree's copy of the directory mise was started from (not a tas
             arg <CMD>
         }
         flag --all help="Open the task picker with tasks from every project in the monorepo" conflicts=--affected
+        flag --global help="Open the task picker with only the global tasks" {
+            long_help #"""
+Open the task picker with only the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`.
+"""#
+            conflicts "--affected" "--tag" "--no-global"
+        }
+        flag --no-global help="Open the task picker without the global tasks" {
+            long_help #"""
+Open the task picker without the global tasks
+
+Global tasks come from the global config, such as `~/.config/mise/config.toml`, and the global task directory, `~/.config/mise/tasks`. Combine with `--all` or `--multi` to filter those pickers too.
+"""#
+            conflicts "--affected" "--tag" "--global"
+        }
+        flag --multi help="Open the task picker as a checklist and run every task you check" {
+            long_help #"""
+Open the task picker as a checklist and run every task you check
+
+Space checks a task, `/` filters, and Enter runs the checked tasks as if they were named with `:::`. Needs an interactive terminal. Combine with `--all` to list the tasks from every project in the monorepo.
+"""#
+            conflicts "--affected" "--tag"
+        }
         flag "-c --continue-on-error" help="Continue running tasks even if one fails"
         flag "-C --cd" help="Change to this directory before running the tasks" {
             arg <DIR>
@@ -7340,6 +8227,9 @@ Per-host filtering does not work: Linux and macOS exit with an error, and Window
         flag --allow-write help="Allow writes to a specific path (implies `--deny-write` for everything else)" var=#true {
             arg <PATH>
         }
+        flag --allow-unix help="Allow connections to the Unix socket at a specific path, or to every socket under it if PATH is a directory (implies `--deny-unix` for every other socket). Abstract sockets created inside the sandbox stay reachable. Linux 7.1 or later only." var=#true {
+            arg <PATH>
+        }
         flag --deny-all help="Block reads, writes, network, and env vars"
         flag --deny-env help="Block env var inheritance except PATH, HOME, USER, SHELL, TERM, COLORTERM, and LANG" {
             long_help #"""
@@ -7351,6 +8241,7 @@ On Windows it also keeps the variables programs need to start, such as `SystemRo
         flag --deny-net help="Block all network access"
         flag --deny-read help="Block filesystem reads (system libraries and tool directories stay readable)"
         flag --deny-write help="Block filesystem writes except temporary and device paths (/tmp, /dev)"
+        flag --deny-unix help="Block connections to Unix sockets outside the sandbox (Linux 7.1 or later only)"
         flag --fresh-env help="Bypass the environment cache and recompute the environment"
         flag --no-cache help="Do not use the cache for remote tasks" env=MISE_TASK_REMOTE_NO_CACHE
         flag --no-deps help="Do not run `[deps]` providers that have `auto = true` before the tasks"
@@ -7800,14 +8691,17 @@ cmd trust help="Mark a config file as trusted" effect=write {
 Mark a config file as trusted
 
 Trust lets mise load the parts of a config file that can run code or change
-your environment. Without it, mise prompts, skips the file, or fails with an
+your environment. A mise command you type in a terminal, with stdin, stdout
+and stderr all on it, trusts the project's config for you and says so, unless
+paranoid mode's `config` category is on or the config belongs to another
+account. Otherwise mise prompts, skips the file, or fails with an
 untrusted-config error when it cannot prompt.
 
 A file with no template syntax that contains only `min_version`, `[tools]`
 entries with plain version strings (or arrays of them), and `[tasks]` in
 which no task lists `secrets` does not need trust unless paranoid mode is on.
-Commands that run project code (`mise run`, task shorthand such as
-`mise build`, `mise install`, `mise exec`, `mise watch`, and
+Commands that run project code (`mise run`, the `mise <task>` shorthand,
+`mise install`, `mise exec`, `mise watch`, and
 `mise daemons start|restart|register`) trust their active config
 automatically.
 
@@ -7817,7 +8711,9 @@ setting), which have trust of their own. Give a file's path to trust only
 that file.
 
 Trusting a config file in a repository's main checkout also trusts the same
-path in its git worktrees. Paranoid mode (https://mise.jdx.dev/paranoid.html)
+path in its git worktrees. `--worktrees` trusts it in every checkout of the
+repository instead, from any of them, which is how worktrees of a bare
+repository share trust. Paranoid mode (https://mise.jdx.dev/paranoid.html)
 turns off automatic and worktree trust and requires trust, tied to the
 file's contents, for every config outside the global and system config.
 See https://mise.jdx.dev/security.html#configuration-trust
@@ -7839,10 +8735,19 @@ Does not trust or untrust any files.
 """#
     }
     flag --untrust help="Remove explicit trust for this config"
+    flag --worktrees help="Trust this config in every checkout of its git repository" {
+        long_help #"""
+Trust this config in every checkout of its git repository
+
+Covers the same path in the main checkout and in every linked worktree, including worktrees created later and worktrees of a bare repository. A config at another path in a worktree still needs its own trust. With `--untrust`, removes this grant. Not available in paranoid mode, which ties trust to each file's contents.
+"""#
+        conflicts "--all" "--ignore" "--show"
+    }
     flag "-h --help" help="Print help" action=help builtin=#true
     arg "[CONFIG_FILE]" help="The config file whose trust status to change" required=#false
     example "mise trust" help="Trust the nearest untrusted config in this directory or a parent, and in paranoid mode the env files it reads"
     example "mise trust ~/src/app/mise.toml" help="Trust a specific file"
+    example "mise trust --worktrees" help="Trust the nearest config here in every worktree of this git repository"
     example "mise trust --show" help="List configs here and above with their trust status"
     complete config_file type=path
 }
@@ -7992,6 +8897,9 @@ are enabled; see https://mise.jdx.dev/dev-tools/mise-lock.html
 The version you upgraded from is removed after the `upgrade.prune_after`
 setting's grace period unless a tracked config or tool stub still uses it.
 Pass `--prune` to remove it now or `--no-prune` to keep it.
+A replaced system install that needs `sudo` to remove is kept instead,
+because later commands never prompt for a password; pass `--prune` or run
+`mise prune --system` to remove it.
 """#
     after_long_help "\u{1b}[1m\u{1b}[4mDeprecation:\u{1b}[22m\u{1b}[24m\n\nThe `-l` shorthand for `--bump` is deprecated and will be removed in mise 2027.8.5.\nUse `-b` or `--bump` instead.\n\nThe `--local` flag is deprecated in favor of `--no-global`. mise warns about it from\n2027.1.0 and removes it in 2027.7.0."
     flag "-b --bump" help="Upgrade past the configured range to the newest release, and update the config to match" {
@@ -8016,6 +8924,13 @@ With --bump, write the resolved version instead of keeping the request's precisi
     flag "-n --dry-run" help="Show what would change without changing anything"
     flag "-x --exclude" help="Tools to exclude from upgrading, such as go python" var=#true {
         arg <INSTALLED_TOOL>
+    }
+    flag --vulnerable help="Only upgrade tools with a known vulnerability" {
+        long_help #"""
+Only upgrade tools with a known vulnerability
+
+Looks up the installed versions in OSV.dev, as `mise audit` does, and upgrades only the affected tools: within their configured range, or to the newest release with `--bump`. Warns about affected tools that have no newer version to upgrade to, and about upgrades that are still affected.
+"""#
     }
     flag --dry-run-code help="Like --dry-run, but exit with code 1 if there are outdated tools" {
         long_help #"""
@@ -8098,6 +9013,7 @@ Upgrades every configured tool when omitted.
     example "mise upgrade --dry-run" help="Show what would be upgraded"
     example "mise upgrade --exclude go" help="Upgrade everything except go"
     example "mise upgrade --interactive" help="Choose tools from a menu"
+    example "mise upgrade --vulnerable" help="Upgrade only tools with a known vulnerability (see `mise audit`)"
     example "mise upgrade --global claude" help="Upgrade claude within the global config's request, leaving project config alone"
 }
 cmd usage hide=#true help="Generate a usage CLI spec" effect=read {
@@ -8339,6 +9255,8 @@ cmd watch help="Run tasks and rerun them when files change" unknown_flags=value 
 Run tasks and rerun them when files change
 
 Runs the tasks with `mise run` under watchexec, then reruns them whenever one of their `sources` changes, including the sources of their dependencies unless you pass `--skip-deps`. When no selected task declares `sources`, watchexec watches the current directory. With no task, runs the `default` task.
+
+Several tasks separated by `:::` share one watcher and one `mise run`. A change that matches any of their sources runs all of them again, each subject to its usual up-to-date check, and `--restart` restarts them all. A change while they are running is ignored unless you set `--restart`, `--signal` or `--on-busy-update`. To watch tasks independently, run a separate `mise watch` for each, for example from a wrapper task.
 
 Choose what to watch with `--watch`, `--exts`, and `--filter`, and use `--print-events` to see what triggered a run. Arguments for the task go after `--`. Requires watchexec, which `mise use -g watchexec` installs.
 
@@ -8978,6 +9896,26 @@ mise which node --version
 """# help="Show the version that provides it"
 }
 config {
+    prop offline optional=#true type=bool help="Check that the lockfile is up to date, without changing it" long_help=#"""
+Check that the lockfile is up to date, without changing it
+
+Reads each lockfile in scope and fails, listing each problem, when a
+locked install (`mise install --locked`) would reject it: a configured
+tool or tool stub whose request no longer matches a locked version, a
+platform entry without the URL or checksum the install needs, or a
+dependency graph that is missing, was edited, or does not describe the
+locked package. It checks the platforms `mise lock` would lock (see
+`--platform`) and the scopes `locked_scopes` enforces. It runs offline
+and writes nothing: remote task includes are skipped, and a remote
+config include is read from its cache, failing when it was never
+fetched. Each platform entry lists the provenance type recorded when
+the lockfile was generated (such as `github-attestations`), `checksum
+only`, or `none`. A locked install may check only the recorded checksum
+(see `locked_verify_provenance`). Combine with `--json` for one object
+per platform entry.
+"""# {
+        cli "--check"
+    }
     prop task.remote_no_cache optional=#true type=bool env=MISE_TASK_REMOTE_NO_CACHE help="Do not use the cache for remote tasks" {
         cli "--no-cache"
     }

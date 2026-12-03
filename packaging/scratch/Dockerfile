@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Distroless mise image: the static musl release binary plus CA roots, nothing
 # else. Meant as a `COPY --from=` source for any base image; it can also run
 # `mise` directly for commands that do not execute installed tools.
@@ -11,7 +11,7 @@
 # image could not reach any HTTPS registry. Alpine ships the bundle as part of
 # its base image, so this stage copies a file without running anything and
 # never needs emulation.
-FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS certs
+FROM --platform=$BUILDPLATFORM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS certs
 
 FROM scratch
 ARG TARGETARCH

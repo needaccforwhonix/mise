@@ -22,7 +22,7 @@ pub use confirm::TaskConfirm;
 pub use decl::{TaskDecl, TaskTemplate};
 pub use decls::{TaskDecls, TaskTemplateDecls};
 pub use dep::TaskDep;
-pub use lock::TaskLock;
+pub use lock::{NamedLock, TaskLock};
 pub use outputs::TaskOutputs;
 pub(crate) use schema::{defs as schema_defs, task_template as template_schema};
 pub use secrets::{G7_TEXT, TaskSecrets};
@@ -184,11 +184,14 @@ pub enum RunEntry {
     },
     /// Run multiple tasks in parallel
     TaskGroup { tasks: Vec<String> },
+    /// Run multiple scripts in parallel, each as a hidden copy of the task
+    Parallel { parallel: Vec<String> },
 }
 
 // Written by hand rather than `#[serde(untagged)]`, so an entry that matches no shape says which
 // shapes there are. A table reads as untagged did: as a single task when `task`, `args` and `env`
 // parse, which then ignores `tasks`, and otherwise as a task group, which ignores the others.
+// `parallel` is read only from a table with neither `task` nor `tasks`.
 impl<'de> Deserialize<'de> for RunEntry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct RunEntryVisitor;
@@ -197,7 +200,7 @@ impl<'de> Deserialize<'de> for RunEntry {
             type Value = RunEntry;
 
             fn expecting(&self, formatter: &mut Formatter) -> fmt::Result {
-                formatter.write_str("a script string or a table with `task` or `tasks`")
+                formatter.write_str("a script string or a table with `task`, `tasks` or `parallel`")
             }
 
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -214,7 +217,7 @@ impl<'de> Deserialize<'de> for RunEntry {
                 // checked; any other key is skipped where serde_ignored can report it.
                 let mut table = toml::Table::new();
                 while let Some(key) = map.next_key::<String>()? {
-                    if matches!(key.as_str(), "task" | "args" | "env" | "tasks") {
+                    if matches!(key.as_str(), "task" | "args" | "env" | "tasks" | "parallel") {
                         table.insert(key, map.next_value()?);
                     } else {
                         map.next_value::<serde::de::IgnoredAny>()?;
@@ -253,9 +256,15 @@ impl<'de> Deserialize<'de> for RunEntry {
                     (Some(Ok(group)), _) => Ok(group),
                     // a table with `task` reports what is wrong with it as a single task
                     (_, Some(e)) | (Some(Err(e)), None) => Err(e),
-                    (None, None) => Err(M::Error::custom(
-                        "a run entry table needs `task` (one task) or `tasks` (tasks run in parallel)",
-                    )),
+                    (None, None) => match field("parallel") {
+                        Some(parallel) => parallel
+                            .try_into()
+                            .map(|parallel| RunEntry::Parallel { parallel })
+                            .map_err(|e| M::Error::custom(format!("`parallel`: {e}"))),
+                        None => Err(M::Error::custom(
+                            "a run entry table needs `task` (one task), `tasks` (tasks run in parallel) or `parallel` (scripts run in parallel)",
+                        )),
+                    },
                 }
             }
         }
@@ -315,6 +324,21 @@ mod run_entry_tests {
                 .to_string()
                 .contains("needs `task`")
         );
+        // `parallel` holds scripts, and is read only without `task` or `tasks`
+        assert!(matches!(
+            parse(r#"{ parallel = ["echo a", "echo b"] }"#).unwrap(),
+            RunEntry::Parallel { parallel } if parallel == ["echo a", "echo b"]
+        ));
+        assert!(matches!(
+            parse(r#"{ tasks = ["a"], parallel = ["echo a"] }"#).unwrap(),
+            RunEntry::TaskGroup { tasks } if tasks == ["a"]
+        ));
+        assert!(
+            parse(r#"{ parallel = "echo a" }"#)
+                .unwrap_err()
+                .to_string()
+                .contains("`parallel`")
+        );
         // an unknown key is skipped where serde_ignored sees it
         let mut ignored = vec![];
         let des = toml::Deserializer::parse(r#"run = { task = "lint", tsak = 1 }"#).unwrap();
@@ -351,6 +375,10 @@ impl std::hash::Hash for RunEntry {
                 2u8.hash(state);
                 tasks.hash(state);
             }
+            RunEntry::Parallel { parallel } => {
+                3u8.hash(state);
+                parallel.hash(state);
+            }
         }
     }
 }
@@ -377,6 +405,7 @@ impl Display for RunEntry {
                 Ok(())
             }
             RunEntry::TaskGroup { tasks } => write!(f, "tasks: {}", tasks.join(", ")),
+            RunEntry::Parallel { parallel } => write!(f, "parallel: {}", parallel.join(", ")),
         }
     }
 }
@@ -593,6 +622,8 @@ pub struct TaskCacheConfig {
     pub enabled: bool,
     /// Report project files read or written outside the declared cache contract.
     pub audit: bool,
+    /// Run the task in a sandbox derived from its sources and outputs.
+    pub sandbox: bool,
     /// Ambient environment variables whose resolved values affect the cache key.
     pub env: Vec<String>,
     /// Commands whose stdout and stderr affect the cache key.
@@ -646,14 +677,20 @@ pub struct TaskConfig {
     pub cache: Option<TaskCacheConfig>,
     #[schemars(with = "Option<shapes::RustCacheDecl>")]
     pub rust_cache: Option<TaskRustCacheConfig>,
-    /// experimental ambient environment variable names added to every enabled task cache key in this config scope
+    /// ambient environment variable names added to every enabled task cache key in this config scope
+    #[schemars(transform = crate::experimental::TASK_GLOBAL_ENV.labels())]
     pub global_env: Vec<String>,
-    /// experimental ambient environment variable names preserved under environment denial without affecting task cache keys
+    /// ambient environment variable names preserved under environment denial without affecting task cache keys
+    #[schemars(transform = crate::experimental::TASK_GLOBAL_ENV.labels())]
     pub global_pass_through_env: Vec<String>,
-    /// experimental config-root-relative source patterns added to every task in this config scope; entries may reference input groups with @group:<name>
+    /// config-root-relative source patterns added to every task in this config scope; entries may reference input groups with @group:<name>
+    #[schemars(transform = crate::experimental::TASK_INPUT_GROUPS.labels())]
     pub global_inputs: Vec<String>,
-    /// experimental reusable config-root-relative source groups referenced with @group:<name>
-    #[schemars(with = "IndexMap<String, shapes::TaskInputGroup>")]
+    /// reusable config-root-relative source groups referenced with @group:<name>
+    #[schemars(
+        with = "IndexMap<String, shapes::TaskInputGroup>",
+        transform = crate::experimental::TASK_INPUT_GROUPS.labels()
+    )]
     pub input_groups: IndexMap<String, Vec<String>>,
     #[schemars(with = "Option<shapes::TaskIncludes>")]
     pub includes: Option<Vec<String>>,
@@ -699,13 +736,16 @@ mod shape_tests {
         let declared = keys::<TaskDependencyTable>();
         assert_eq!(
             declared,
-            ["args", "env", "optional", "task"].map(String::from).into()
+            ["args", "env", "optional", "tag", "task"]
+                .map(String::from)
+                .into()
         );
         for key in &declared {
             let sample = match key.as_str() {
                 "task" => "\"build\"",
                 "args" => "[\"a\"]",
                 "env" => "{ A = \"b\" }",
+                "tag" => "[\"lint\"]",
                 _ => "true",
             };
             let table = format!(

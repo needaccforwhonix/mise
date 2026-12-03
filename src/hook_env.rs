@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::prelude::*;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -305,16 +306,21 @@ fn check_exit_early_fast() -> bool {
 
     // Every staleness check below returns via force_full_run() so the slow path
     // knows this run must reach build_session and refresh the session.
+    // A stale file must not skip the new-match check below, or a file moved in
+    // at the same time would never be recorded for its hook.
+    let mut stale = false;
     // Check if any loaded config files have been modified
     for config_path in &PREV_SESSION.loaded_configs {
         if let Ok(metadata) = config_path.metadata() {
             if let Ok(modified) = metadata.modified()
                 && mtime_to_millis(modified) > PREV_SESSION.latest_update
             {
-                return force_full_run();
+                stale = true;
+                break;
             }
         } else if !config_path.exists() {
-            return force_full_run();
+            stale = true;
+            break;
         }
     }
     // Check if any files accessed by tera template functions have been modified
@@ -323,10 +329,12 @@ fn check_exit_early_fast() -> bool {
             if let Ok(modified) = metadata.modified()
                 && mtime_to_millis(modified) > PREV_SESSION.latest_update
             {
-                return force_full_run();
+                stale = true;
+                break;
             }
         } else if !path.exists() {
-            return force_full_run();
+            stale = true;
+            break;
         }
     }
     // Check if any files from [[watch_files]] patterns have been modified
@@ -335,11 +343,32 @@ fn check_exit_early_fast() -> bool {
             if let Ok(modified) = metadata.modified()
                 && mtime_to_millis(modified) > PREV_SESSION.latest_update
             {
-                return force_full_run();
+                stale = true;
+                break;
             }
         } else if !path.exists() {
+            stale = true;
+            break;
+        }
+    }
+    if !PREV_SESSION.watch_patterns.is_empty() {
+        let known: HashSet<&PathBuf> = PREV_SESSION.watch_files.iter().collect();
+        let new_matches: Vec<PathBuf> = PREV_SESSION
+            .watch_patterns
+            .iter()
+            .flat_map(|p| p.new_matches(&known))
+            .collect();
+        if !new_matches.is_empty() {
+            // A file moved in keeps its old mtime, so the slow path would not
+            // see it as modified; record it so its watch_files hook still runs.
+            for path in new_matches {
+                watch_files::add_modified_file(path);
+            }
             return force_full_run();
         }
+    }
+    if stale {
+        return force_full_run();
     }
     if have_trust_state_dirs_been_modified() {
         return force_full_run();
@@ -520,6 +549,11 @@ pub struct HookEnvSession {
     /// Stored so the fast-path can detect changes without loading config.
     #[serde(default, with = "session_paths")]
     pub watch_files: Vec<PathBuf>,
+    /// The [[watch_files]] patterns behind `watch_files`. The fast path matches
+    /// them again, so a file created later is noticed wherever it appears,
+    /// without comparing directory mtimes that unrelated files would also change.
+    #[serde(default)]
+    pub watch_patterns: Vec<WatchPattern>,
     #[serde(default, with = "session_paths::option")]
     dir: Option<PathBuf>,
     env_var_hash: String,
@@ -529,6 +563,33 @@ pub struct HookEnvSession {
     /// loading settings. False in sessions from older mise versions.
     #[serde(default)]
     hook_env_shortcuts_unset: bool,
+}
+
+/// A [[watch_files]] pattern, and the directory it is relative to if it has one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchPattern {
+    #[serde(default, with = "session_paths::option")]
+    root: Option<PathBuf>,
+    pattern: String,
+}
+
+impl WatchPattern {
+    /// The files the pattern now matches that the session did not know about.
+    fn new_matches(&self, known: &HashSet<&PathBuf>) -> Vec<PathBuf> {
+        match &self.root {
+            Some(root) => watch_files::glob(root, std::slice::from_ref(&self.pattern))
+                .map(|matches| matches.into_iter().filter(|m| !known.contains(m)).collect())
+                .unwrap_or_default(),
+            None => {
+                let path = PathBuf::from(&self.pattern);
+                if path.exists() && !known.contains(&path) {
+                    vec![path]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
 }
 
 /// A path in `__MISE_SESSION`. serde refuses a path that is not valid UTF-8,
@@ -621,30 +682,67 @@ pub(crate) fn deserialize<T: serde::de::DeserializeOwned>(raw: String) -> Result
     Ok(rmp_serde::from_slice(&writer[..])?)
 }
 
-/// Collect mtimes for config-search ancestor directories.
+/// Collect mtimes for the places a config file could appear or change.
 /// Used by both `should_exit_early_fast` and `build_session` to avoid divergence.
+///
+/// For an ancestor directory itself this is the mtime of each candidate config
+/// file that exists there, not the directory's mtime: unrelated files come and
+/// go in directories like `~` (zsh's `.zsh_history.LOCK` with `share_history`,
+/// editor swap files), and each one would otherwise force a full run at every
+/// prompt. Config subdirectories such as `.config/mise` are still compared by
+/// directory mtime, since a file added to one changes that directory's mtime.
 fn config_search_dir_mtimes() -> Vec<SystemTime> {
     let mut mtimes = Vec::new();
     if let Some(cwd) = &*dirs::CWD
         && let Ok(ancestor_dirs) = file::all_dirs(cwd, &env::MISE_CEILING_PATHS)
     {
-        let config_subdirs = DEFAULT_CONFIG_FILENAMES
+        let config_paths = DEFAULT_CONFIG_FILENAMES
             .iter()
-            .map(|f| Path::new(f).parent().and_then(|p| p.to_str()).unwrap_or(""))
+            .map(String::as_str)
+            .unique()
+            .collect::<Vec<_>>();
+        let config_subdirs = config_paths
+            .iter()
+            .map(|p| Path::new(p).parent().and_then(|p| p.to_str()).unwrap_or(""))
             .unique()
             .collect::<Vec<_>>();
         for dir in ancestor_dirs {
+            // `Config::watch_files` only lists lockfiles that exist, so a new one
+            // is noticed here. The names for the active environments are finite,
+            // so stat them rather than scanning the directory.
+            for path in crate::lockfile::active_lockfile_paths_in_dir(&dir) {
+                if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
+                    mtimes.push(modified);
+                }
+            }
+            for name in &config_paths {
+                if !Path::new(name)
+                    .parent()
+                    .is_none_or(|p| p.as_os_str().is_empty())
+                {
+                    continue;
+                }
+                // The names are glob patterns (literal names are glob-escaped),
+                // so a name with metacharacters is matched, not statted.
+                let matches: Vec<PathBuf> = if name.contains(['*', '?', '[']) {
+                    crate::config::glob_in_dir(&dir, name).unwrap_or_default()
+                } else {
+                    vec![dir.join(name)]
+                };
+                for path in matches {
+                    if let Ok(Ok(modified)) = path.metadata().map(|m| m.modified()) {
+                        mtimes.push(modified);
+                    }
+                }
+            }
             for subdir in &config_subdirs {
+                if subdir.is_empty() {
+                    continue;
+                }
                 // `conf.d/*` names the folder fragments: a file added to one
                 // changes that folder's mtime, not conf.d's.
                 let check_dirs = if subdir.contains(['*', '?', '[']) {
-                    // `dir` is a literal directory: escape its glob metacharacters.
-                    let escaped_dir = glob::Pattern::escape(&dir.to_string_lossy());
-                    glob::glob(&Path::new(&escaped_dir).join(subdir).to_string_lossy())
-                        .map(|paths| paths.flatten().collect())
-                        .unwrap_or_default()
-                } else if subdir.is_empty() {
-                    vec![dir.clone()]
+                    crate::config::glob_in_dir(&dir, subdir).unwrap_or_default()
                 } else {
                     vec![dir.join(subdir)]
                 };
@@ -668,6 +766,15 @@ pub async fn build_session(
     config_paths: IndexSet<PathBuf>,
 ) -> Result<HookEnvSession> {
     let mut max_modtime = UNIX_EPOCH;
+    let watch_patterns: Vec<WatchPattern> = watch_files
+        .iter()
+        .flat_map(|wfp| {
+            wfp.patterns.iter().map(|pattern| WatchPattern {
+                root: wfp.root.clone(),
+                pattern: pattern.clone(),
+            })
+        })
+        .collect();
     let resolved_watch_files = get_watch_files(watch_files)?;
     for cf in &resolved_watch_files {
         if let Ok(Ok(modified)) = cf.metadata().map(|m| m.modified()) {
@@ -696,6 +803,7 @@ pub async fn build_session(
         .config_files
         .values()
         .flat_map(|cf| cf.included_paths())
+        .chain(config.referenced_config_paths())
         .collect();
     // A remote include is stored in a cache file that is rewritten when it
     // refreshes. It is checked on every prompt like any loaded config, so
@@ -738,6 +846,7 @@ pub async fn build_session(
         aliases,
         tera_files: config.tera_files.clone(),
         watch_files: resolved_watch_files.into_iter().collect(),
+        watch_patterns,
         loaded_configs,
         loaded_tools,
         config_paths,
@@ -804,8 +913,120 @@ pub fn clear_old_env_patches(shell: &dyn Shell) -> EnvDiffPatches {
     patches
 }
 
-pub(crate) fn clear_old_env(shell: &dyn Shell) -> String {
-    build_env_commands(shell, &clear_old_env_patches(shell))
+/// Names the directory of the mise executable when activation added it to PATH.
+pub const ACTIVATE_DIR_KEY: &str = "__MISE_ACTIVATE_DIR";
+
+/// Set by a saved Nushell module around the `mise deactivate` that resets an
+/// inherited activation, when the module does not add the mise directory itself.
+pub const RESET_KEY: &str = "__MISE_RESET";
+
+/// Take the directory activation added for the mise executable back off PATH.
+///
+/// Only `mise deactivate` does this. [`clear_old_env_patches`] also runs inside
+/// `hook-env` and at the start of a re-activation, where the session stays
+/// activated and the directory has to remain.
+pub fn remove_activate_dir(patches: &mut EnvDiffPatches) {
+    let original = env::__MISE_ORIG_PATH.as_deref().unwrap_or_default();
+    let original = crate::windows_posix::orig_path_for_windows(original);
+    patch_activate_dir(patches, |path, dir| {
+        without_added_entry(path, &original, dir)
+    });
+}
+
+/// Keep the directory activation added through the reset that precedes a
+/// re-activation. The new activation sees it on PATH and does not add it again.
+pub fn keep_activate_dir(patches: &mut EnvDiffPatches) {
+    let current = env::var("PATH").unwrap_or_default();
+    patch_activate_dir(patches, |path, dir| with_kept_entry(path, &current, dir));
+}
+
+fn patch_activate_dir(patches: &mut EnvDiffPatches, update: impl Fn(&str, &Path) -> String) {
+    let Ok(dir) = env::var(ACTIVATE_DIR_KEY) else {
+        return;
+    };
+    for patch in patches {
+        if let EnvDiffOperation::Change(k, path) = patch
+            && k == &*PATH_KEY
+        {
+            *path = update(path, Path::new(&dir));
+        }
+    }
+}
+
+/// The positions of `dir` in `paths`. The recorded spelling wins: another
+/// spelling counts only when that one is absent, since on a case-sensitive
+/// volume it can name a different directory.
+fn entry_positions(paths: &[PathBuf], dir: &Path) -> Vec<usize> {
+    let find = |matches: &dyn Fn(&Path) -> bool| {
+        (0..paths.len())
+            .filter(|i| matches(&paths[*i]))
+            .collect::<Vec<_>>()
+    };
+    let exact = find(&|p| p.as_os_str() == dir.as_os_str());
+    if exact.is_empty() {
+        find(&|p| file::paths_eq(p, dir))
+    } else {
+        exact
+    }
+}
+
+/// Remove the copy of `dir` that activation added, unless `path` holds no more
+/// copies of it than `original` did.
+fn without_added_entry(path: &str, original: &str, dir: &Path) -> String {
+    let mut paths: Vec<PathBuf> = env::split_paths(path).collect();
+    let original: Vec<PathBuf> = env::split_paths(original).collect();
+    let positions = entry_positions(&paths, dir);
+    if positions.len() <= entry_positions(&original, dir).len() {
+        return path.to_string();
+    }
+    // Activation put its copy right ahead of the original PATH, so a copy
+    // appended after that point is the user's.
+    let first = positions.first().copied().unwrap_or(0);
+    let original_start = original_start(&paths, &original, first);
+    let added = positions
+        .iter()
+        .rfind(|i| **i < original_start)
+        .or(positions.last());
+    if let Some(i) = added {
+        paths.remove(*i);
+    }
+    join_or(paths, path)
+}
+
+/// Where the original PATH begins within `paths`: at its first intact copy at
+/// or after `from`, the first copy of the mise directory. A copy ahead of that
+/// was prepended by the user, and taking the first one after it keeps appended
+/// entries from being mistaken for the original. If the user has since edited
+/// it, match what is left of it from the end.
+fn original_start(paths: &[PathBuf], original: &[PathBuf], from: usize) -> usize {
+    let intact = (!original.is_empty())
+        .then(|| {
+            let mut windows = paths[from..].windows(original.len());
+            windows.position(|w| w == original).map(|i| i + from)
+        })
+        .flatten();
+    intact.unwrap_or_else(|| {
+        original.iter().rev().fold(paths.len(), |end, entry| {
+            paths[..end].iter().rposition(|p| p == entry).unwrap_or(end)
+        })
+    })
+}
+
+/// Put `dir` back in front of `path` when `current` has it and `path` lost it.
+fn with_kept_entry(path: &str, current: &str, dir: &Path) -> String {
+    let mut paths: Vec<PathBuf> = env::split_paths(path).collect();
+    let current: Vec<PathBuf> = env::split_paths(current).collect();
+    if entry_positions(&current, dir).is_empty() || !entry_positions(&paths, dir).is_empty() {
+        return path.to_string();
+    }
+    paths.insert(0, dir.to_path_buf());
+    join_or(paths, path)
+}
+
+fn join_or(paths: Vec<PathBuf>, fallback: &str) -> String {
+    env::join_paths(paths)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| fallback.to_string())
 }
 
 /// Clear all aliases from the previous session. Called only during deactivation.
@@ -999,8 +1220,126 @@ pub fn build_alias_commands(
 
 #[cfg(test)]
 mod tests {
-    use super::{FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag};
+    use super::{
+        FAST_PATH_FORCED_FULL_RUN, force_full_run, has_preclap_logging_flag, with_kept_entry,
+        without_added_entry,
+    };
+    use crate::env;
+    use std::path::Path;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn without_added_entry_removes_only_the_copy_activation_added() {
+        let join = |paths: &[&str]| {
+            env::join_paths(paths)
+                .unwrap()
+                .to_string_lossy()
+                .to_string()
+        };
+        let dir = Path::new("/opt/mise/bin");
+        let original = join(&["/usr/bin"]);
+        let removed =
+            |path: &[&str], original: &str| without_added_entry(&join(path), original, dir);
+
+        assert_eq!(removed(&["/opt/mise/bin", "/usr/bin"], &original), original);
+        // a copy the user added after activation stays in front
+        assert_eq!(
+            removed(
+                &["/opt/mise/bin", "/user", "/opt/mise/bin", "/usr/bin"],
+                &original
+            ),
+            join(&["/opt/mise/bin", "/user", "/usr/bin"])
+        );
+        // an appended copy stays at the end
+        assert_eq!(
+            removed(&["/opt/mise/bin", "/usr/bin", "/opt/mise/bin"], &original),
+            join(&["/usr/bin", "/opt/mise/bin"])
+        );
+        // appending part or all of the original PATH does not move its start
+        let two = join(&["/usr/bin", "/bin"]);
+        for appended in [&["/usr/bin"][..], &["/usr/bin", "/bin"]] {
+            let mut tail = vec!["/usr/bin", "/bin", "/opt/mise/bin"];
+            tail.extend_from_slice(appended);
+            let mut path = vec!["/opt/mise/bin"];
+            path.extend_from_slice(&tail);
+            assert_eq!(removed(&path, &two), join(&tail));
+        }
+        // nor does prepending a copy of it
+        assert_eq!(
+            removed(
+                &["/usr/bin", "/opt/mise/bin", "/usr/bin", "/opt/mise/bin"],
+                &original
+            ),
+            join(&["/usr/bin", "/usr/bin", "/opt/mise/bin"])
+        );
+        // an original PATH the user has edited is still found
+        assert_eq!(
+            removed(&["/opt/mise/bin", "/bin", "/opt/mise/bin"], &two),
+            join(&["/bin", "/opt/mise/bin"])
+        );
+        // another spelling is left alone while the recorded one is there
+        assert_eq!(
+            removed(&["/opt/mise/bin", "/usr/bin", "/opt/Mise/bin"], &original),
+            join(&["/usr/bin", "/opt/Mise/bin"])
+        );
+        // a reset puts back the copy it lost
+        let current = join(&["/opt/mise/bin", "/usr/bin"]);
+        assert_eq!(with_kept_entry(&original, &current, dir), current);
+        assert_eq!(with_kept_entry(&current, &current, dir), current);
+        assert_eq!(with_kept_entry(&original, &original, dir), original);
+        // nothing to remove once PATH is already back to the original
+        assert_eq!(removed(&["/usr/bin"], &original), original);
+        let had_it = join(&["/opt/mise/bin", "/usr/bin"]);
+        assert_eq!(removed(&["/opt/mise/bin", "/usr/bin"], &had_it), had_it);
+    }
+
+    #[test]
+    fn glob_in_dir_matches_like_glob_with_an_escaped_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("we[ir]d dir");
+        for sub in ["conf.d/a", "conf.d/b"] {
+            std::fs::create_dir_all(dir.join(".config/mise").join(sub)).unwrap();
+        }
+        std::fs::write(dir.join(".config/mise/conf.d/c.toml"), "").unwrap();
+        for pattern in [
+            ".config/mise/conf.d/*",
+            ".config/mise/conf.d/*/mise.toml",
+            ".config/mise/conf.d/*.toml",
+            ".config/nothing/*",
+            ".*/mise/conf.d/c.toml",
+            ".config/mise/conf.d/.*",
+        ] {
+            let escaped = glob::Pattern::escape(&dir.to_string_lossy());
+            let mut expected: Vec<_> = glob::glob(
+                &std::path::Path::new(&escaped)
+                    .join(pattern)
+                    .to_string_lossy(),
+            )
+            .unwrap()
+            .flatten()
+            .collect();
+            let mut actual = crate::config::glob_in_dir(&dir, pattern).unwrap();
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "{pattern}");
+        }
+        assert_eq!(
+            crate::config::glob_in_dir(&dir, ".config/mise/conf.d/*")
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn glob_in_dir_walks_backslash_patterns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("config[dev]").join("nested")).unwrap();
+        let found = crate::config::glob_in_dir(dir, "config[[]dev]\\nested").unwrap();
+        assert_eq!(found, vec![dir.join("config[dev]").join("nested")]);
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| value.to_string()).collect()

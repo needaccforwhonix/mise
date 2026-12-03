@@ -6,8 +6,9 @@ use eyre::{Result, WrapErr, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::args::BackendArg;
-use crate::config::Config;
+use crate::config::{Config, Settings, SettingsExt};
 use crate::file::display_path;
+use crate::hooks::{self, Hooks, UninstalledToolInfo};
 use crate::toolset::{ToolVersion, ToolsetBuilder};
 use crate::ui::multi_progress_report::MultiProgressReport;
 
@@ -143,6 +144,39 @@ pub fn schedule(tv: &ToolVersion, after: Duration) -> Result<()> {
     save_state(&state)
 }
 
+/// Whether removing the installation at `install_path` needs sudo, as one in a
+/// root-owned system installs directory does for a normal user.
+pub fn needs_sudo_to_remove(install_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        install_path
+            .parent()
+            .is_some_and(crate::system_install::needs_elevation)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = install_path;
+        false
+    }
+}
+
+/// Whether pruning the installation at `install_path` needs sudo: to remove it,
+/// or to rebuild the system shims that removing a system version changes, which
+/// can be root-owned when the installs directory is not.
+pub fn needs_sudo_to_prune(install_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        needs_sudo_to_remove(install_path)
+            || (crate::env::install_path_category(install_path)
+                == crate::env::InstallPathCategory::System
+                && crate::system_install::needs_elevation(&crate::dirs::system_shims()))
+    }
+    #[cfg(not(unix))]
+    {
+        needs_sudo_to_remove(install_path)
+    }
+}
+
 pub fn forget_path(path: &Path) -> Result<()> {
     if !state_path().exists() {
         return Ok(());
@@ -194,7 +228,17 @@ pub async fn auto_prune() -> Result<()> {
     // project, and recording it would replace what the project's snapshots say.
     let _suspended = crate::install_layout::snapshots::suspend();
     let config = Config::get().await?;
-    let prunable = crate::toolset::prunable_tools(&config, Vec::<&BackendArg>::new()).await?;
+    // The user did not ask for this, so a tracked config that cannot be loaded here
+    // is summarized in one line instead of warned about file by file.
+    let (prunable, skipped) =
+        crate::config::with_quiet_tracked_config_errors(crate::toolset::prunable_tools(
+            &config,
+            Vec::<&BackendArg>::new(),
+            crate::toolset::PruneScope::UserAndSystem,
+        ))
+        .await;
+    crate::config::warn_quiet_tracked_problems(skipped, "deferred prune");
+    let prunable = prunable?;
     let prunable_by_path = prunable
         .into_iter()
         .map(|(backend, tv)| (tv.install_path(), (backend, tv)))
@@ -207,6 +251,19 @@ pub async fn auto_prune() -> Result<()> {
         .into_iter()
         .map(|(_, tv)| tv.install_path())
         .collect::<HashSet<_>>();
+
+    let system_installs = Settings::get().system_installs_dir().to_path_buf();
+    let installs_roots = [crate::dirs::INSTALLS.to_path_buf(), system_installs];
+
+    // The due versions the loop below will uninstall.
+    let uninstalling = due
+        .iter()
+        .filter(|(_, entry)| !needs_sudo_to_prune(&entry.install_path))
+        .filter_map(|(_, entry)| prunable_by_path.get(&entry.install_path))
+        .map(|(_, tv)| UninstalledToolInfo::from(tv))
+        .collect::<Vec<_>>();
+    hooks::run_uninstall_hooks(&config, Hooks::Preuninstall, &uninstalling, false).await;
+    let mut uninstalled = Vec::with_capacity(uninstalling.len());
 
     let mpr = MultiProgressReport::get();
     let mut install_state_changed = false;
@@ -224,25 +281,45 @@ pub async fn auto_prune() -> Result<()> {
             prunable_by_path
                 .get(install_path)
                 .map(|(_, tv)| tv.ba().installs_path().to_path_buf())
-        } else if let Some(installs_dir) = install_path
-            .parent()
-            .filter(|parent| parent.starts_with(*crate::dirs::INSTALLS))
-            .filter(|parent| *parent != *crate::dirs::INSTALLS)
-        {
+        } else if let Some(installs_dir) = install_path.parent().filter(|parent| {
+            installs_roots
+                .iter()
+                .any(|root| parent.starts_with(root) && parent != root)
+        }) {
             Some(installs_dir.to_path_buf())
         } else {
             warn!(
-                "ignoring tool purgatory entry outside the user installs directory: {}",
+                "ignoring tool purgatory entry outside the user and system installs directories: {}",
                 display_path(install_path)
             );
             entries_to_remove.push((key, entry));
             continue;
         };
+        // Deferred pruning runs inside whatever command came next, which must
+        // not stop to ask for a sudo password. `upgrade` does not schedule a
+        // version that needs sudo, but a receipt can still get here: the
+        // directory may have become root-owned since, or the receipt was
+        // written by a mise from before that check. A version that is already
+        // gone still has its system shims rebuilt below, which can need sudo too.
+        if needs_sudo_to_prune(install_path) {
+            if install_path.exists() {
+                warn!(
+                    "not removing {display} automatically because it needs sudo; remove it with `mise prune --system`"
+                );
+            } else {
+                warn!(
+                    "{display} was removed, but updating the system shims needs sudo; run `mise reshim --system`"
+                );
+            }
+            entries_to_remove.push((key, entry));
+            continue;
+        }
         let remove_missing_links = |dir: &Option<PathBuf>| match dir {
             Some(dir) => crate::runtime_symlinks::remove_missing_symlinks_in_dir(dir),
             None => Ok(()),
         };
         if let Some((backend, tv)) = prunable_by_path.get(install_path) {
+            let info = UninstalledToolInfo::from(tv);
             let pr = mpr.add(&format!("uninstall {display}"));
             match backend
                 .uninstall_version(&config, tv, pr.as_ref(), false)
@@ -250,6 +327,7 @@ pub async fn auto_prune() -> Result<()> {
             {
                 Ok(()) => {
                     pr.finish();
+                    uninstalled.push(info);
                     install_state_changed = true;
                     match remove_missing_links(&installs_dir) {
                         Ok(()) => entries_awaiting_reconciliation.push((key, entry)),
@@ -260,7 +338,12 @@ pub async fn auto_prune() -> Result<()> {
                         }
                     }
                 }
-                Err(err) => warn!("failed to prune deferred {display}: {err:#}"),
+                Err(err) => {
+                    warn!("failed to prune deferred {display}: {err:#}");
+                    if info.is_removed() {
+                        uninstalled.push(info);
+                    }
+                }
             }
         } else if !install_path.exists() {
             // A missing version is already gone, but backend discovery may no
@@ -295,7 +378,14 @@ pub async fn auto_prune() -> Result<()> {
         }
     }
     mpr.finish_progress();
+    hooks::run_uninstall_hooks(&config, Hooks::Postuninstall, &uninstalled, false).await;
     if install_state_changed {
+        // The removed paths say which install roots lost a version, so a system
+        // version's shims are rebuilt as well as the user's.
+        let removed_paths = entries_awaiting_reconciliation
+            .iter()
+            .map(|(_, entry)| entry.install_path.clone())
+            .collect::<Vec<_>>();
         let reconcile = async {
             let config = Config::reset().await?;
             // Resolved here and not through `get_toolset`, which would cache a
@@ -304,11 +394,10 @@ pub async fn auto_prune() -> Result<()> {
             let mut ts =
                 crate::toolset::Toolset::from(config.get_tool_request_set().await?.clone());
             ts.resolve(&config).await?;
-            crate::config::rebuild_shims_and_runtime_symlinks(
+            crate::config::rebuild_shims_and_runtime_symlinks_after_removal(
                 &config,
                 &ts,
-                &[],
-                crate::lockfile::LockfileUpdateMode::Normal,
+                &removed_paths,
             )
             .await
         }

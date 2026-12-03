@@ -110,6 +110,39 @@ pub fn file_hash_blake3(path: &Path, pr: Option<&dyn SingleReport>) -> Result<St
     Ok(format!("{}", hash.to_hex()))
 }
 
+/// The algorithms `ensure_checksum` verifies, as written before the `:` in
+/// a `<algorithm>:<digest>` checksum.
+pub const CHECKSUM_ALGORITHMS: &[&str] = &[
+    "blake3", "sha512", "sha256", "sha224", "sha384", "sha1", "md5",
+];
+
+/// Whether `checksum` is `<algorithm>:<digest>` with an algorithm
+/// `ensure_checksum` can verify.
+pub fn is_verifiable_checksum(checksum: &str) -> bool {
+    checksum
+        .split_once(':')
+        .is_some_and(|(algo, _)| CHECKSUM_ALGORITHMS.contains(&algo))
+}
+
+/// Whether `checksum` is `<algorithm>:<digest>` with an algorithm
+/// `ensure_checksum` can verify and a digest of that algorithm's length in
+/// hexadecimal.
+pub fn is_well_formed_checksum(checksum: &str) -> bool {
+    let Some((algo, digest)) = checksum.split_once(':') else {
+        return false;
+    };
+    let hex_len = match algo {
+        "blake3" | "sha256" => 64,
+        "sha512" => 128,
+        "sha384" => 96,
+        "sha224" => 56,
+        "sha1" => 40,
+        "md5" => 32,
+        _ => return false,
+    };
+    digest.len() == hex_len && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn ensure_checksum(
     path: &Path,
     checksum: &str,
@@ -169,6 +202,9 @@ pub fn parse_shasums(text: &str) -> HashMap<String, String> {
             let name = parts.next()?;
             // Strip coreutils binary-mode marker (e.g. "<hash> *file.tar.gz").
             let name = name.strip_prefix('*').unwrap_or(name);
+            // `sha256sum ./file.tar.gz` writes the path as given; callers look up the
+            // bare file name, so key the row by the name without the leading `./`.
+            let name = name.strip_prefix("./").unwrap_or(name);
             Some((name.into(), hash.into()))
         })
         .collect()
@@ -179,6 +215,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parse_shasums_keys_rows_by_file_name() {
+        let digest = |c: char| c.to_string().repeat(64);
+        let text = format!(
+            "{a}  ./tool.zip\n{b} *./bin.tar.gz\n{c}  linux/tool.zip\n{d}  macos/tool.zip\n",
+            a = digest('a'),
+            b = digest('b'),
+            c = digest('c'),
+            d = digest('d'),
+        );
+        let rows = parse_shasums(&text);
+        assert_eq!(rows.get("tool.zip"), Some(&digest('a')));
+        assert_eq!(rows.get("bin.tar.gz"), Some(&digest('b')));
+        assert_eq!(rows.get("linux/tool.zip"), Some(&digest('c')));
+        assert_eq!(rows.get("macos/tool.zip"), Some(&digest('d')));
+        assert!(!rows.contains_key("./tool.zip"));
+    }
+
+    #[test]
     fn parse_sum_output_drops_the_escape_prefix() {
         let digest = "a".repeat(64);
         assert_eq!(parse_sum_output(&format!("{digest}  /tmp/tool\n")), digest);
@@ -186,6 +240,61 @@ mod tests {
             parse_sum_output(&format!("\\{digest}  /tmp/my\\\\tool\n")),
             digest
         );
+    }
+
+    #[test]
+    fn checksum_algorithms_are_the_ones_ensure_checksum_computes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        file::write(&path, b"artifact").unwrap();
+        for algo in CHECKSUM_ALGORITHMS {
+            let err = ensure_checksum(&path, "00", None, algo).unwrap_err();
+            assert!(err.is::<ChecksumMismatch>(), "{algo}: {err}");
+            assert!(is_verifiable_checksum(&format!("{algo}:00")));
+        }
+        assert!(ensure_checksum(&path, "00", None, "no-such-algorithm").is_err());
+        assert!(!is_verifiable_checksum("no-such-algorithm:00"));
+        assert!(!is_verifiable_checksum("00"));
+    }
+
+    #[test]
+    fn well_formed_checksums_have_a_full_hex_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("artifact");
+        file::write(&path, b"artifact").unwrap();
+        for algo in CHECKSUM_ALGORITHMS {
+            // the digest `ensure_checksum` computes, which has the length to accept
+            let err = ensure_checksum(&path, "00", None, algo).unwrap_err();
+            let digest = err
+                .downcast_ref::<ChecksumMismatch>()
+                .unwrap()
+                .actual
+                .clone();
+            assert!(
+                is_well_formed_checksum(&format!("{algo}:{digest}")),
+                "{algo}"
+            );
+            assert!(
+                is_well_formed_checksum(&format!("{algo}:{}", digest.to_uppercase())),
+                "{algo}"
+            );
+            assert!(!is_well_formed_checksum(&format!("{algo}:")), "{algo}");
+            assert!(!is_well_formed_checksum(&format!("{algo}:00")), "{algo}");
+            assert!(
+                !is_well_formed_checksum(&format!("{algo}:{}0", digest)),
+                "{algo}"
+            );
+            let not_hex = "z".repeat(digest.len());
+            assert!(
+                !is_well_formed_checksum(&format!("{algo}:{not_hex}")),
+                "{algo}"
+            );
+        }
+        assert!(!is_well_formed_checksum(&format!(
+            "crc32:{}",
+            "0".repeat(8)
+        )));
+        assert!(!is_well_formed_checksum(&"0".repeat(64)));
     }
 
     #[test]

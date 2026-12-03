@@ -1,6 +1,8 @@
 use crate::args::{BackendArg, ToolArg};
 use crate::config::config_file::mise_toml::EnvList;
-use crate::config::env_directive::{EnvDirective, EnvResolveOptions, EnvResults, ToolsFilter};
+use crate::config::env_directive::{
+    EnvDirective, EnvResolveOptions, EnvResults, Rendered, ToolsFilter,
+};
 use crate::config::{self, Config, SettingsExt};
 use crate::path_env::PathEnv;
 use crate::task::task_script_parser::TaskScriptParser;
@@ -21,8 +23,8 @@ use std::fmt::{Debug, Display, Formatter};
 use std::hash::{Hash, Hasher};
 use std::iter::once;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::LazyLock as Lazy;
+use std::sync::{Arc, Weak};
 use std::{ffi, fmt, path};
 use xx::regex;
 
@@ -45,6 +47,7 @@ pub mod run_report;
 pub mod task_affected;
 pub mod task_cache;
 mod task_cache_audit;
+pub(crate) mod task_cache_sandbox;
 mod task_cache_store;
 pub(crate) mod task_confirm;
 pub mod task_context_builder;
@@ -64,6 +67,7 @@ pub mod task_run_log;
 pub mod task_scheduler;
 mod task_script_parser;
 pub mod task_source_checker;
+mod task_source_gitignore;
 pub(crate) mod task_sources;
 pub(crate) mod task_template;
 pub mod task_tool_installer;
@@ -76,10 +80,11 @@ pub(crate) use task_cache::TaskCacheOutput;
 pub use task_cache::{TaskArtifactCache, TaskCacheConfig, TaskCacheMode};
 pub(crate) use task_cache_audit::TaskCacheAudit;
 pub(crate) use task_confirm::TaskConfirm;
-pub(crate) use task_load_context::monorepo_scope;
 pub use task_load_context::{TaskLoadContext, expand_colon_task_syntax, is_workspace_project_task};
+pub(crate) use task_load_context::{expand_colon_task_syntax_in, monorepo_scope};
 pub use task_output::{TaskOutput, TaskOutputExt};
 pub use task_script_parser::{has_any_args_defined, has_any_usage_spec};
+pub use task_source_gitignore::is_gitignore_entry;
 pub(crate) use task_template::TaskTemplate;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -89,6 +94,48 @@ pub enum TaskRunPhase {
     #[default]
     Normal,
     Post,
+    /// A script of a `{ parallel = [...] }` run entry, run as a hidden copy of its task.
+    Script,
+}
+
+/// Takes the output a `{ parallel = [...] }` script printed, for its task's cache entry.
+#[derive(Clone)]
+pub(crate) struct ParallelOutputSink(
+    pub Arc<dyn Fn(Vec<task_cache::TaskCacheOutput>) + Send + Sync>,
+);
+
+impl std::fmt::Debug for ParallelOutputSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ParallelOutputSink")
+    }
+}
+
+/// What a `{ parallel = [...] }` script takes from its task, which runs it as a hidden copy
+/// of itself.
+///
+/// The task owns its temp and output directories. A script holds them only while it runs,
+/// by upgrading these references, so they outlive a script still running when a failing one
+/// makes the task return early, and copies of the script kept for output keep nothing alive.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParallelParent {
+    /// The outputs of the task's cached dependencies, which the script's cache sandbox lets it
+    /// read. The script has no dependencies of its own to find them from.
+    pub dependency_outputs: Vec<PathBuf>,
+    /// Under `cache.sandbox`, the task's temp directory, which the script gets as `TMPDIR` so
+    /// it shares files with the task's other run entries.
+    pub sandbox_tmp: Option<Weak<tempfile::TempDir>>,
+    /// Under `cache.sandbox`, the output directories the task created for its scripts. The
+    /// empty ones are removed once the task and every running script have let go of them.
+    pub created_output_dirs: Option<Weak<task_cache_sandbox::CreatedDirs>>,
+    /// When the task's run is cached, adds what the script printed to the task's cache entry,
+    /// so that a cache hit replays it too.
+    pub output_sink: Option<ParallelOutputSink>,
+    /// The task's source baseline, which `task_source_files(only_changed=true)` measures
+    /// against. The script writes none of its own: the task's is advanced when it succeeds.
+    pub source_baseline: Option<PathBuf>,
+    /// What `--secrets` or `--secrets-all` granted the task. The script is part of the task,
+    /// so it receives the same grant, which its generated name would not find.
+    pub cli_grant: Option<crate::secrets::SecretGrant>,
 }
 
 pub(crate) struct ResolvedTaskDependencies {
@@ -110,7 +157,7 @@ impl Task {
 
     pub fn graph_display_name(&self) -> String {
         match self.run_phase {
-            TaskRunPhase::Normal => self.display_name.clone(),
+            TaskRunPhase::Normal | TaskRunPhase::Script => self.display_name.clone(),
             TaskRunPhase::Post => format!("{} (post)", self.display_name),
         }
     }
@@ -129,8 +176,8 @@ use task_sources::TaskOutputs;
 pub use task_sources::{RawOutputTemplates, TaskOutputsExt};
 
 pub use mise_config::task::{
-    RunEntry, Silent, TaskDaemons, TaskDecl, TaskLock, TaskRustCacheConfig, TaskToolValue,
-    TaskToolValueMap, TaskWatchOptions,
+    NamedLock, RunEntry, Silent, TaskDaemons, TaskDecl, TaskLock, TaskRustCacheConfig,
+    TaskToolValue, TaskToolValueMap, TaskWatchOptions,
 };
 
 /// Turning a task's tool declaration into a request, and rendering its templates, needs mise's
@@ -139,6 +186,33 @@ pub(crate) trait TaskToolValueExt {
     fn to_tool_arg(&self, tool: &str) -> Result<ToolArg>;
     fn has_template(&self) -> bool;
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()>;
+}
+
+/// What a run adds to a task's template context beyond [`Task::tera_ctx`], which only knows the
+/// config's own toolset and vars.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskTemplateExtras {
+    /// Vars resolved from the task's own config hierarchy (monorepo tasks).
+    pub(crate) vars: Option<IndexMap<String, String>>,
+    /// The `tools` map of the toolset the task runs with, which includes the task's own
+    /// `tools`.
+    pub(crate) tools: Option<Arc<HashMap<String, crate::toolset::ToolInfos>>>,
+}
+
+/// `future`, a render of a task's templates, in that task's scope: a task only the operator wrote
+/// ([`Task::is_operators`]) keeps `env` and `vars` for its templates in safe mode, in its
+/// metadata, its `run` scripts and its usage spec alike. Any other task's templates lose them,
+/// even when it renders inside the trusted scope of the operator's work, such as one of their
+/// tasks or tools. Boxed: held inline, the scope nests the render's future in that of every
+/// caller, which then takes too deep a layout for the compiler to build.
+fn in_task_template_scope<'a, T: 'a>(
+    operators: bool,
+    future: impl std::future::Future<Output = T> + Send + 'a,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>> {
+    Box::pin(crate::tera::with_templates_trusted(
+        operators,
+        Box::pin(future),
+    ))
 }
 
 fn task_tool_value_has_template(value: &toml::Value) -> bool {
@@ -153,7 +227,7 @@ fn task_tool_value_has_template(value: &toml::Value) -> bool {
 impl TaskToolValueExt for TaskToolValue {
     fn to_tool_arg(&self, tool: &str) -> Result<ToolArg> {
         match self {
-            Self::String(version) => format!("{tool}@{version}").parse(),
+            Self::String(version) => ToolArg::from_parts(tool, version),
             Self::Map(map) => {
                 let mut task_options = ToolVersionOptions::default();
                 for (key, value) in &map.opts {
@@ -193,26 +267,38 @@ impl TaskToolValueExt for TaskToolValue {
     }
 
     fn render_templates(&mut self, tera: &mut TeraEngine, context: &tera::Context) -> Result<()> {
+        use crate::config::config_file::mise_toml::{render_option_for_backend, shield_raw_blocks};
+
+        /// `for_backend`: the option is rendered again by the backend.
         fn render_value(
             value: &mut toml::Value,
             tera: &mut TeraEngine,
             context: &tera::Context,
+            for_backend: bool,
         ) -> Result<()> {
             match value {
+                // Backends render tool options again at install time: a raw block's body is
+                // code for that render, and what this render substituted (an env var, a
+                // command's output) stays data there, as for `[tools]` options.
+                toml::Value::String(value) if contains_template_syntax(value) && for_backend => {
+                    *value = render_option_for_backend(shield_raw_blocks(value), |shielded| {
+                        Ok(render_str(tera, shielded, context)?)
+                    })?;
+                }
                 toml::Value::String(value) if contains_template_syntax(value) => {
                     *value = render_str(tera, value, context)?;
                 }
                 toml::Value::Array(values) => {
                     for value in values {
                         if task_tool_value_has_template(value) {
-                            render_value(value, tera, context)?;
+                            render_value(value, tera, context, for_backend)?;
                         }
                     }
                 }
                 toml::Value::Table(values) => {
                     for (_, value) in values.iter_mut() {
                         if task_tool_value_has_template(value) {
-                            render_value(value, tera, context)?;
+                            render_value(value, tera, context, for_backend)?;
                         }
                     }
                 }
@@ -231,9 +317,14 @@ impl TaskToolValueExt for TaskToolValue {
                 if contains_template_syntax(&map.version) {
                     map.version = render_str(tera, &map.version, context)?;
                 }
-                for value in map.opts.values_mut() {
+                for (key, value) in map.opts.iter_mut() {
                     if task_tool_value_has_template(value) {
-                        render_value(value, tera, context)?;
+                        // A typed core option (`install_env`, `lazy_bins`, ...) is read as this
+                        // render leaves it, as it is for `[tools]`: nothing renders it again to
+                        // undo an escape.
+                        let for_backend = !ToolVersionOptions::is_typed_core_option(key);
+                        render_value(value, tera, context, for_backend)
+                            .wrap_err_with(|| format!("in tool option {key}"))?;
                     }
                 }
             }
@@ -252,7 +343,9 @@ pub(crate) trait RunEntryExt {
 impl RunEntryExt for RunEntry {
     fn render(&self, tera: &mut TeraEngine, tera_ctx: &tera::Context) -> crate::Result<Self> {
         match self {
-            RunEntry::Script(s) => Ok(RunEntry::Script(s.clone())),
+            // Each parallel script renders in the copy of the task that runs it, as a script
+            // entry does in the task itself, so the entry is not rendered here.
+            RunEntry::Script(_) | RunEntry::Parallel { .. } => Ok(self.clone()),
             RunEntry::SingleTask { task, args, env } => {
                 let task = if contains_template_syntax(task) {
                     render_str(tera, task, tera_ctx)?
@@ -302,7 +395,7 @@ impl RunEntryExt for RunEntry {
 
     fn has_tera_template(&self) -> bool {
         match self {
-            RunEntry::Script(_) => false,
+            RunEntry::Script(_) | RunEntry::Parallel { .. } => false,
             RunEntry::SingleTask { task, args, env } => {
                 contains_template_syntax(task)
                     || args.iter().any(|a| contains_template_syntax(a))
@@ -332,6 +425,9 @@ pub struct Task {
     /// Internal execution occurrence. A task referenced as both a regular and
     /// post dependency must run once in each phase.
     pub(crate) run_phase: TaskRunPhase,
+    /// For a `{ parallel = [...] }` script ([`TaskRunPhase::Script`]): what it takes from its
+    /// task rather than working out itself.
+    pub(crate) parallel_parent: ParallelParent,
     pub name: String,
     pub display_name: String,
     pub description: String,
@@ -379,6 +475,13 @@ pub struct Task {
     /// Boolean fields explicitly present in a structured TOML task definition.
     pub(crate) toml_bool_presence: TaskTomlBoolPresence,
     pub dir: Option<String>,
+    /// `dir` is the output of a template render, not a template.
+    ///
+    /// `dir` is rendered once, when the task loads. What that pass substitutes (`{{ cwd }}`, an
+    /// env value, `exec()` output) is data: a path that contains `{{ ... }}` is still a path, and
+    /// rendering it again would run an `exec()` that came in as a directory name. Unset while
+    /// `dir` is as written, which includes a template that failed to render.
+    pub(crate) dir_rendered: bool,
     pub hide: bool,
     pub global: bool,
     pub raw: bool,
@@ -441,6 +544,10 @@ pub struct Task {
     /// run `exec()` from a task directory that loaded without trust on the strength of its
     /// template-free contents.
     pub(crate) file_from_discovery: bool,
+    /// The package directory of a script inferred from a workspace manifest such as
+    /// `package.json`. Its tools come from that directory's config hierarchy, which holds the
+    /// package's idiomatic version files (`.nvmrc`, ...), wherever the script runs from.
+    pub(crate) package_root: Option<PathBuf>,
 
     /// This task was loaded from a TOML file in `task_config.includes`.
     ///
@@ -476,12 +583,16 @@ pub struct Task {
     pub deny_net: bool,
     /// Block env var inheritance
     pub deny_env: bool,
+    /// Block connections to Unix sockets outside the sandbox
+    pub deny_unix: bool,
     /// Allow reads from specific paths
     pub allow_read: Vec<std::path::PathBuf>,
     /// Allow writes to specific paths
     pub allow_write: Vec<std::path::PathBuf>,
     /// Allow network to specific hosts
     pub allow_net: Vec<String>,
+    /// Allow connections to the Unix sockets at specific paths
+    pub allow_unix: Vec<std::path::PathBuf>,
     /// Allow specific env vars through
     pub allow_env: Vec<String>,
     /// Preserve ambient env vars when env inheritance is denied without hashing their values
@@ -630,7 +741,7 @@ fn scan_mise_header_entries(body: &str) -> Vec<MiseHeaderEntry> {
     // only that function accepted `# MISE`, a spaced `# MISE tools."x".version`
     // was suppressed from the usage text *and* never became config: it set
     // nothing and said nothing.
-    let header_regex = regex!(r"^(?:#|//|::)\s*(?:MISE|\[MISE\]) (.*)$");
+    let header_regex = regex!(r"^(?:#|//|::|--)\s*(?:MISE|\[MISE\]) (.*)$");
     // A TOML key path: bare segments, quoted segments, or a dotted mix. The old
     // `[a-z0-9_.-]+` matched neither a quoted segment nor an uppercase one, so
     // `tools."http:ruff".version = …` and `env.FOO = "bar"` were not recognised
@@ -639,8 +750,11 @@ fn scan_mise_header_entries(body: &str) -> Vec<MiseHeaderEntry> {
     // Whitespace is allowed around the dots (TOML's `dot-sep = ws %x2E ws`) but
     // not in place of them, which is what keeps usage directives out: a
     // `flag "--jobs" default="4"` reaches a quote before it can reach the `=`.
+    // Nothing has to follow the `=`: a key with no value is still config, and
+    // the TOML parser is what says so. Skipping `deny_net=` here ran the task
+    // without the restriction and without a message.
     let entry_regex = regex!(
-        r#"^\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*\s*=\s*[^\n]+$"#
+        r#"^\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')(?:\s*\.\s*(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*'))*\s*=[^\n]*$"#
     );
     let mut entries: Vec<MiseHeaderEntry> = vec![];
     let mut open: Option<(MiseHeaderEntry, TomlOpenState)> = None;
@@ -723,14 +837,25 @@ const FILE_TASK_BODY_KEYS: &[&str] = &["run", "run_windows", "file", "usage"];
 
 /// Header keys whose value guards how a task runs. A bad one fails the task instead of being
 /// skipped, so a typo cannot drop a confirmation prompt, a sandbox restriction or a lock.
+/// `cache` is one of them because `cache.sandbox` is a sandbox restriction, each `allow_*` list
+/// because a non-empty one turns its deny on, and `extends` because the template it names can
+/// carry any of these.
 const FILE_TASK_GUARD_KEYS: &[&str] = &[
     "confirm",
     "lock",
+    "cache",
+    "extends",
     "deny_all",
     "deny_read",
     "deny_write",
     "deny_net",
     "deny_env",
+    "deny_unix",
+    "allow_read",
+    "allow_write",
+    "allow_net",
+    "allow_env",
+    "allow_unix",
 ];
 
 /// Reads a file task's merged `#MISE` header into a [`TaskDecl`], the type a `[tasks.<name>]`
@@ -812,17 +937,27 @@ fn header_decl(mut info: toml::Table, path: &Path) -> Result<TaskDecl> {
 /// checked whole; script files are checked through their `#MISE` headers (the
 /// only part parsed and rendered at load).
 pub(crate) fn file_declares_secrets(path: &Path, body: &str) -> bool {
-    fn table_declares(v: &toml::Value) -> bool {
-        v.as_table().is_some_and(|t| t.contains_key("secrets"))
+    use toml::de::DeValue;
+    fn as_table<'a, 'i>(v: &'a DeValue<'i>) -> Option<&'a toml::de::DeTable<'i>> {
+        match v {
+            DeValue::Table(t) => Some(t),
+            _ => None,
+        }
+    }
+    fn table_declares(v: &DeValue<'_>) -> bool {
+        as_table(v).is_some_and(|t| t.keys().any(|k| k.get_ref() == "secrets"))
     }
     let body = file::strip_utf8_bom(body);
     if path.extension().is_some_and(|e| e == "toml") {
-        let Ok(toml::Value::Table(root)) = toml::from_str::<toml::Value>(body) else {
+        // the document as the parser reads it, like `file_has_decoded_template`
+        let Ok(root) = toml::de::DeTable::parse(body) else {
             return false;
         };
         // a task file is `[name] ...` tables; also accept a top-level `[tasks.name]` shape
-        root.values().any(|v| {
-            table_declares(v) || v.as_table().is_some_and(|t| t.values().any(table_declares))
+        root.get_ref().values().any(|v| {
+            let v = v.get_ref();
+            table_declares(v)
+                || as_table(v).is_some_and(|t| t.values().any(|v| table_declares(v.get_ref())))
         })
     } else {
         header_declares_secrets(body)
@@ -838,16 +973,19 @@ pub(crate) fn header_declares_secrets(body: &str) -> bool {
 }
 
 pub(crate) fn file_has_decoded_template(path: &Path, body: &str) -> bool {
-    use crate::config::config_file::mise_toml::toml_value_has_template;
     // Must see exactly what the loader sees. `Task::from_path_unrendered_with_cf` strips a
     // byte-order mark before scanning headers, so leaving one here would let a `#MISE` on line 1
     // hide an escaped template from this check and then render it anyway -- the caller runs the
     // two back to back on the same file.
     let body = file::strip_utf8_bom(body);
     if path.extension().is_some_and(|e| e == "toml") {
-        // Unparseable TOML won't load as a task file (it errors before any
-        // render), so it doesn't need trust on this account.
-        toml::from_str::<toml::Value>(body).is_ok_and(|v| toml_value_has_template(&v))
+        // The document as the parser reads it: `load_task_file` deserializes the same text into
+        // `Tasks`, which keeps entries `toml::Value` drops or fails on. A document the parser
+        // rejects does not load as a task file (it errors before any render), so it does not
+        // need trust on this account.
+        toml::de::DeTable::parse(body).is_ok_and(|doc| {
+            crate::config::config_file::mise_toml::toml_document_has_template(doc.get_ref())
+        })
     } else {
         header_has_decoded_template(body)
     }
@@ -865,31 +1003,137 @@ pub(crate) fn header_has_decoded_template(body: &str) -> bool {
         .any(|value| toml_value_has_template(&value))
 }
 
-#[cfg(test)]
-fn parse_task_script_usage(file: &Path) -> usage::Result<usage::Spec> {
-    parse_task_script_usage_with_env(file, None, "")
+/// The script a file task names, read once for its usage spec, so that the text whose trust is
+/// checked is the text that is parsed.
+pub(crate) struct TaskScript {
+    path: PathBuf,
+    text: std::io::Result<String>,
+    /// Whether the script was left unread because the run refuses it (see
+    /// [`Task::read_script_for_inspection`]).
+    refused: bool,
 }
 
-/// `preamble` is the task's `usage` field, which a file task only has from a template it
-/// extends: it comes first, ahead of the script's own `#USAGE` lines.
+impl TaskScript {
+    /// `path` comes from config that may not be trusted yet, so it is read like a config
+    /// file: only a regular file, and only up to the size limit.
+    fn read(path: PathBuf) -> Self {
+        let text = crate::file::read_config_to_string(&path)
+            .map_err(|err| std::io::Error::other(format!("{err:#}")));
+        Self {
+            path,
+            text,
+            refused: false,
+        }
+    }
+
+    /// The script at `path`, not read because the run refuses it: it parses as a script with
+    /// no `#USAGE` lines, and nothing it would name is read.
+    fn refused(path: PathBuf) -> Self {
+        Self {
+            path,
+            text: Ok(String::new()),
+            refused: true,
+        }
+    }
+}
+
+#[cfg(test)]
+fn parse_task_script_usage(file: &Path) -> usage::Result<usage::Spec> {
+    parse_task_script_usage_with_env(file, None, "", true)
+}
+
+#[cfg(test)]
 fn parse_task_script_usage_with_env(
     file: &Path,
     env: Option<&EnvMap>,
     preamble: &str,
+    trusted: bool,
 ) -> usage::Result<usage::Spec> {
-    // `file` comes from config that may not be trusted yet, so it is read like
-    // a config file: only a regular file, and only up to the size limit.
-    let script = crate::file::read_config_to_string(file)
-        .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
+    let script = TaskScript::read(file.to_path_buf());
+    parse_task_script_text_usage(&script, env, preamble, trusted)
+}
+
+/// `preamble` is the task's `usage` field, which a file task only has from a template it
+/// extends: it comes first, ahead of the script's own `#USAGE` lines. `trusted` is whether
+/// the spec may name files to read (see [`refuse_usage_file_reads`]).
+fn parse_task_script_text_usage(
+    script: &TaskScript,
+    env: Option<&EnvMap>,
+    preamble: &str,
+    trusted: bool,
+) -> usage::Result<usage::Spec> {
+    let file = script.path.as_path();
+    let text = match &script.text {
+        Ok(text) => text,
+        Err(err) => return Err(std::io::Error::new(err.kind(), err.to_string()).into()),
+    };
     // Same reason as the `#MISE` header scan: `#USAGE` on line 1 is invisible behind a mark.
-    let mut raw = extract_usage_from_comments(crate::file::strip_utf8_bom(&script));
+    let mut raw = extract_usage_from_comments(crate::file::strip_utf8_bom(text));
     if !preamble.trim().is_empty() {
         raw = format!("{}\n{raw}", preamble.trim_end());
     }
+    // Then the script's `#USAGE` lines are looked for by usage-lib's rules, which are not
+    // mise's, in the text already read. An untrusted task's are checked like its own before
+    // they are parsed.
     if raw.trim().is_empty() {
-        return usage::Spec::parse_script(file);
+        let raw = usage_lib_script_text(text);
+        if !trusted {
+            refuse_usage_file_reads(file, &raw)?;
+        }
+        return parse_usage_lib_raw(file, &raw);
     }
-    parse_task_usage_raw(file, &hoist_root_usage_mounts(&raw).unwrap_or(raw), env)
+    let raw = hoist_root_usage_mounts(&raw).unwrap_or(raw);
+    if !trusted {
+        refuse_usage_file_reads(file, &raw)?;
+    }
+    parse_task_usage_raw(file, &raw, env)
+}
+
+/// Refuse the nodes of a usage spec that make its parser read another file: `include`, and
+/// the `schema file=` of an `output`.
+///
+/// This is for a task whose config is not trusted, or any project task in safe mode, whose
+/// spec is parsed without a run: to complete `mise run`, for `mise tasks ls --usage`,
+/// `mise tasks info`, `mise tasks deps` and `mise tasks validate`. The parser reads those
+/// files while it parses, from whatever path the spec names, so unlike the commands of a spec
+/// they cannot be taken out of the result. A file that is not a spec is quoted in the error, a
+/// schema file is printed as part of the spec, and an include that names itself recurses until
+/// the stack overflows.
+///
+/// The nodes are found with the KDL parser `usage::Spec` uses rather than by searching the
+/// text, because a node name can be quoted or escaped. Text that does not parse reads no file,
+/// and is left for `usage::Spec` to report.
+fn refuse_usage_file_reads(file: &Path, raw: &str) -> usage::Result<()> {
+    use usage::kdl::{KdlDocument, KdlNode};
+    fn find(doc: &KdlDocument) -> Option<&KdlNode> {
+        doc.nodes().iter().find_map(|node| {
+            let reads_file = match node.name().value() {
+                "include" => true,
+                "schema" => node.entry("file").is_some(),
+                _ => false,
+            };
+            match reads_file {
+                true => Some(node),
+                false => node.children().and_then(find),
+            }
+        })
+    }
+    let Ok(doc) = raw.parse::<KdlDocument>() else {
+        return Ok(());
+    };
+    // Safe mode keeps a project task untrusted whatever was trusted, so trust is no advice there.
+    let why = match config::Settings::safe_mode() {
+        true => "safe mode reads no file a project task's spec names",
+        false => "this task's config is not trusted: run `mise trust` to read it",
+    };
+    match find(&doc) {
+        Some(node) => Err(usage::error::UsageErr::InvalidInput(
+            format!("`{}` reads a file, and {why}", node.name().value()),
+            node.span(),
+            usage::miette::NamedSource::new(file.to_string_lossy(), raw.to_string()),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Render a usage spec failure with the detail its `Display` leaves behind.
@@ -898,13 +1142,37 @@ fn parse_task_script_usage_with_env(
 /// the message naming it, the offending span and the spec text itself all live in the
 /// diagnostic, which neither eyre nor a derived `Debug` asks for. Going through the reporter
 /// is what turns a spec error back into something that names a line.
-pub(crate) fn render_usage_err(err: usage::error::UsageErr) -> String {
-    format!("{:?}", usage::miette::Error::from(err))
+///
+/// The KDL parser recovers from an error and carries on, so it reports every error it finds,
+/// and each is rendered with the whole line it is on. Specs are parsed from config that is not
+/// trusted yet to list and complete tasks, and one long line of errors would render to the
+/// square of its size, so only the first few errors are rendered and the rest are counted.
+pub(crate) fn render_usage_err(mut err: usage::error::UsageErr) -> String {
+    const SHOWN: usize = 5;
+    let mut more = 0;
+    if let usage::error::UsageErr::KdlError(kdl) = &mut err {
+        more = kdl.diagnostics.len().saturating_sub(SHOWN);
+        kdl.diagnostics.truncate(SHOWN);
+    }
+    let mut rendered = format!("{:?}", usage::miette::Error::from(err));
+    if more > 0 {
+        rendered.push_str(&format!("\n\n  ... and {more} more errors"));
+    }
+    rendered
 }
 
 /// Parse a task's `usage` field, naming the task and what was wrong with its spec.
-pub(crate) fn parse_task_usage_field(task_name: &str, spec: &str) -> Result<usage::Spec> {
-    spec.parse::<usage::Spec>().map_err(|err| {
+/// `trusted` is whether the spec may name files to read (see [`refuse_usage_file_reads`]).
+pub(crate) fn parse_task_usage_field(
+    task_name: &str,
+    spec: &str,
+    trusted: bool,
+) -> Result<usage::Spec> {
+    let parsed = match trusted {
+        true => spec.parse::<usage::Spec>(),
+        false => refuse_usage_file_reads(Path::new(""), spec).and_then(|()| spec.parse()),
+    };
+    parsed.map_err(|err| {
         eyre!(
             "invalid usage spec for task '{task_name}'\n{}",
             render_usage_err(err)
@@ -917,11 +1185,13 @@ pub(crate) fn parse_task_usage_field(task_name: &str, spec: &str) -> Result<usag
 /// A script that cannot be read still warns and yields an empty spec: that is not a spec
 /// problem, and `mise tasks validate` reports a missing task file on its own.
 fn parse_task_script_usage_checked(
-    file: &Path,
+    script: &TaskScript,
     env: Option<&EnvMap>,
     preamble: &str,
+    trusted: bool,
 ) -> Result<usage::Spec> {
-    match parse_task_script_usage_with_env(file, env, preamble) {
+    let file = script.path.as_path();
+    match parse_task_script_text_usage(script, env, preamble, trusted) {
         Ok(spec) => Ok(spec),
         // Reading the script is the first thing this does, and a script that was discovered
         // and has since been deleted or made unreadable fails there. Calling that an invalid
@@ -946,11 +1216,12 @@ fn parse_task_script_usage_checked(
 /// A file task's spec failing must not take the whole task load down, the same way one
 /// unrecognised `#MISE` key does not: every task in the project is parsed in one loop.
 fn parse_task_script_usage_or_warn(
-    file: &Path,
+    script: &TaskScript,
     env: Option<&EnvMap>,
     preamble: &str,
+    trusted: bool,
 ) -> usage::Spec {
-    parse_task_script_usage_checked(file, env, preamble).unwrap_or_else(|err| {
+    parse_task_script_usage_checked(script, env, preamble, trusted).unwrap_or_else(|err| {
         warn!("{err}");
         usage::Spec::default()
     })
@@ -982,9 +1253,50 @@ fn parse_task_usage_raw(
     Ok(spec)
 }
 
-fn extract_usage_from_comments(full: &str) -> String {
-    let usage_regex = regex!(r"^(?:#|//|::)\s*(?:(USAGE|MISE)|\[(USAGE|MISE)\])(.*)$");
+/// What `usage::Spec::parse_script` makes of `text` read from `file`, without reading the file
+/// again: the copy of the script that was checked is the one parsed.
+///
+/// usage-lib does not export the rules it finds `#USAGE` lines by, so they are copied here, and
+/// a test compares the two.
+#[cfg(test)]
+fn parse_usage_lib_script(file: &Path, text: &str) -> usage::Result<usage::Spec> {
+    parse_usage_lib_raw(file, &usage_lib_script_text(text))
+}
+
+/// The usage text usage-lib's rules find in the script `text`: see [`parse_usage_lib_script`].
+fn usage_lib_script_text(text: &str) -> String {
+    let usage_regex = regex!(r"^(?:#|//|::)(?:USAGE| ?\[USAGE\])(.*)$");
     let blank_comment_regex = regex!(r"^(?:#|//|::)\s*$");
+    let mut usage = vec![];
+    for line in text.lines() {
+        if let Some(captures) = usage_regex.captures(line) {
+            usage.push(captures.get(1).map_or("", |m| m.as_str()).trim());
+        } else if !usage.is_empty() && !blank_comment_regex.is_match(line) {
+            break;
+        }
+    }
+    usage.join("\n")
+}
+
+/// The spec usage-lib makes of `raw`, the usage text [`usage_lib_script_text`] found in `file`.
+fn parse_usage_lib_raw(file: &Path, raw: &str) -> usage::Result<usage::Spec> {
+    let mut spec = usage::Spec::parse_str_with_path(raw, file)?;
+    if spec.bin.is_empty() {
+        spec.bin = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| usage::error::UsageErr::InvalidPath(file.display().to_string()))?
+            .to_string();
+    }
+    if spec.name.is_empty() {
+        spec.name.clone_from(&spec.bin);
+    }
+    Ok(spec)
+}
+
+fn extract_usage_from_comments(full: &str) -> String {
+    let usage_regex = regex!(r"^(?:#|//|::|--)\s*(?:(USAGE|MISE)|\[(USAGE|MISE)\])(.*)$");
+    let blank_comment_regex = regex!(r"^(?:#|//|::|--)\s*$");
     // The same key path `scan_mise_header_entries` looks for. Both markers now
     // allow whitespace after the comment character, so the entry ranges below
     // already cover the ordinary shapes; this stays as the backstop for lines
@@ -1213,23 +1525,67 @@ impl Task {
             .collect()
     }
 
+    /// Whether `path`, one of this task's config sources, is the user's own rather than a
+    /// project's: global or system config, a file in a global task directory, or the file
+    /// this task was loaded from when global or system config's task includes reached it.
+    /// Only loading sets `global` (a task definition that declares it is ignored), so it
+    /// says which config named the file wherever that file is.
+    fn config_source_is_global(&self, path: &Path) -> bool {
+        config::is_global_config(path)
+            || config::is_global_task_include_path(path)
+            || (self.global && path == self.config_source)
+    }
+
     /// Whether the user vouches for every file this task is defined in, so commands its
     /// definition names may run before `mise run`, as shell completion runs a usage spec's
     /// `complete run=` and `mount`. A `[tasks]`-only config and a template-free task file load
     /// without trust because they are inert until run; this is what tells the two apart.
     ///
-    /// Global and system config and the global task directories are the user's own. A
-    /// project's files count once the project is trusted: the file itself, its config root, or
-    /// one of the root's own config files, which is what lets the root's task includes load
-    /// without a check of their own. Safe mode keeps project config inert, trusted or not.
-    /// The `global` field is not consulted because a task definition can set it.
-    pub fn is_trusted(&self, config: &Config) -> bool {
+    /// The user's own files count (see [`Self::config_source_is_global`]). A project's files
+    /// count once the project is trusted: the file itself, its config root, or one of the
+    /// root's own config files, which is what lets the root's task includes load without a
+    /// check of their own. Safe mode keeps project config inert, trusted or not.
+    ///
+    /// The script a TOML task names with `file` is one of those files: its `#USAGE` lines are
+    /// the task's usage spec. See [`Self::file_is_trusted`].
+    ///
+    /// A command typed on a terminal trusts the project it runs in, as it does when loading
+    /// config that needs trust (see `trust_check`), so here it trusts the project of every
+    /// source that is not trusted yet. A command that does not count as typed there leaves the
+    /// task untrusted.
+    pub async fn is_trusted(&self, config: &Arc<Config>) -> bool {
+        self.definition_is_trusted(config) && self.file_is_trusted(config).await
+    }
+
+    /// [`Self::is_trusted`] for the files the task is defined in only, leaving out the script
+    /// a `file` task names: what the definition alone declares, such as its `vars`, `env` and
+    /// the input groups its config cascades, needs no more.
+    pub(crate) fn definition_is_trusted(&self, config: &Config) -> bool {
+        self.sources_are_trusted(config) || self.trust_typed_sources(config)
+    }
+
+    fn trust_typed_sources(&self, config: &Config) -> bool {
+        let untrusted = self.config_sources().into_iter().filter(|path| {
+            !self.config_source_is_global(path) && !config::config_file::is_path_trusted(path)
+        });
+        for path in untrusted {
+            match config::config_file::trust_typed_task_source(path) {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(err) => {
+                    warn!("could not trust {}: {err:#}", display_path(path));
+                    return false;
+                }
+            }
+        }
+        self.sources_are_trusted(config)
+    }
+
+    fn sources_are_trusted(&self, config: &Config) -> bool {
         use crate::config::config_file::{is_path_trusted, is_trusted};
         let safe_mode = config::Settings::safe_mode();
         let trusted = |path: &Path| {
-            config::is_global_config(path)
-                || config::is_global_task_include_path(path)
-                || (!safe_mode && is_path_trusted(path))
+            self.config_source_is_global(path) || (!safe_mode && is_path_trusted(path))
         };
         let root_trusted = || {
             !safe_mode
@@ -1246,11 +1602,114 @@ impl Task {
             && self.additional_config_sources.iter().all(|p| trusted(p))
     }
 
+    /// Whether the script a TOML task names with `file = "..."` is covered by the trust of the
+    /// config that names it, or else trusted itself.
+    ///
+    /// The paranoid `config` category binds a project config's trust to its own content, which
+    /// does not cover a script on disk that changes without it, so there the script needs
+    /// trust of its own, as a script found in a task directory does before it loads. Global
+    /// config is trusted by path, and so are the scripts it names. A remote file is not a path
+    /// `mise trust` can name, so it stays with the config that names it.
+    async fn file_is_trusted(&self, config: &Arc<Config>) -> bool {
+        if !self.file_needs_own_trust() {
+            return true;
+        }
+        // The path the usage spec is read from. A template that does not render names no file.
+        match self.file_path(config).await {
+            Ok(Some(file)) => self.resolved_file_is_trusted(&file),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn file_needs_own_trust(&self) -> bool {
+        !(self.file_from_discovery
+            || self.remote_file_source.is_some()
+            || task_fetcher::TaskFetcher::is_unfetched_remote_task(self)
+            || !config::Settings::get().paranoid.config()
+            || self
+                .config_sources()
+                .into_iter()
+                .all(|p| self.config_source_is_global(p)))
+    }
+
+    /// Fails when paranoid mode reaches `file`, the script this task runs, through a link inside
+    /// a project that leads out of it. The link is the project's to change, so no approval of the
+    /// script's content can vouch for what runs; this refuses the run as loading refuses linked
+    /// config ([`config::config_file::ensure_trust_can_approve`]). `trusted_config_paths` still
+    /// approves it.
+    pub(crate) fn ensure_linked_script_can_run(&self, file: &Path) -> Result<()> {
+        if self.file_needs_own_trust() && !config::config_file::is_script_trusted(file) {
+            config::config_file::ensure_script_trust_can_approve(file)?;
+        }
+        Ok(())
+    }
+
+    fn resolved_file_is_trusted(&self, file: &Path) -> bool {
+        self.resolved_script_is_trusted(file, None)
+    }
+
+    /// [`Self::resolved_file_is_trusted`], judged for `text` when the script was read: the
+    /// script's own trust is bound to its content, and the text that is parsed is the text
+    /// that has to be trusted, not the file as it is when read again.
+    fn resolved_script_is_trusted(&self, file: &Path, text: Option<&str>) -> bool {
+        use config::config_file::{is_script_trusted, is_script_trusted_for_content};
+        !self.file_needs_own_trust()
+            || self.config_source_is_global(file)
+            || match text {
+                Some(text) => is_script_trusted_for_content(file, text),
+                None => is_script_trusted(file),
+            }
+    }
+
+    /// [`Self::is_trusted`] for parsing `script`, the script [`Self::file_path`] resolved and
+    /// read for that parse. A `file` template can render another path each time, and the file
+    /// can change between two reads, so the path that is read and the text read from it are
+    /// what is checked.
+    pub(crate) fn is_trusted_to_read_script(&self, config: &Config, script: &TaskScript) -> bool {
+        !script.refused
+            && self.definition_is_trusted(config)
+            && self.resolved_script_is_trusted(&script.path, script.text.as_deref().ok())
+    }
+
+    /// Whether only the operator wrote this task: every file it is defined in is their own
+    /// (see [`Self::config_source_is_global`], as trust judges it), including a task file
+    /// their config's task includes name from elsewhere, and it extends no template.
+    /// Applying a template records the template's file as a config source, but some tasks are
+    /// built before templates are applied, and a template can come from a project.
+    fn is_operators(&self) -> bool {
+        self.extends.is_none()
+            && self
+                .config_sources()
+                .into_iter()
+                .all(|path| self.config_source_is_global(path))
+    }
+
     pub fn tool_args(&self) -> Result<Vec<ToolArg>> {
-        self.tools
+        let tools = self
+            .tools
             .iter()
             .map(|(tool, value)| value.to_tool_arg(tool))
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        // These are requests the task's config makes, though they are built as arguments, so
+        // in safe mode they are recorded as that config's `[tools]` are
+        // (`ToolRequest::record_safe_mode_credential_hosts`), whichever command resolves them:
+        // a project task's tools get neither netrc credentials on the hosts they name nor
+        // `env` in their templates. A task is the user's own as its templates are
+        // (`Self::is_operators`).
+        if crate::config::Settings::safe_mode() {
+            let project = !self.is_operators();
+            for tool in &tools {
+                crate::config::record_safe_mode_tool(&tool.ba, project);
+                if let Some(request) = &tool.tvr {
+                    crate::toolset::record_safe_mode_credential_hosts(
+                        &request.options().opts,
+                        project,
+                    );
+                }
+            }
+        }
+        Ok(tools)
     }
 
     pub fn new(path: &Path, prefix: &Path, config_root: &Path) -> Result<Task> {
@@ -1915,6 +2374,13 @@ impl Task {
         }
     }
 
+    /// True when the `task.skip` setting names this task. A parallel script is part of its task,
+    /// not a configured task, so a skipped task that shares its generated name does not skip it.
+    pub(crate) fn skipped_by_setting(&self) -> bool {
+        self.run_phase != TaskRunPhase::Script
+            && config::Settings::get().task.skip.contains(&self.name)
+    }
+
     /// True when mise should not run the usage parser against this task's
     /// args. Either the task opted in via `raw_args = true`, or the user
     /// passed `--help`/`-h` after `--` for an ad-hoc passthrough.
@@ -2013,19 +2479,90 @@ impl Task {
             }
         }
     }
+    /// The task's usage spec and its rendered `run` scripts, rendered in the scope of
+    /// [`Self::render`].
     pub(crate) async fn parse_usage_spec_with_vars(
         &self,
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
+    ) -> Result<(usage::Spec, Vec<String>)> {
+        let file = self.read_script_to_run(config).await?;
+        self.parse_usage_spec_with_file(config, cwd, env, extras, file)
+            .await
+    }
+
+    /// The script a `file` task runs, read, after the check that the run would not refuse it:
+    /// a script the run would refuse is not read, nor is what its spec includes.
+    async fn read_script_to_run(&self, config: &Arc<Config>) -> Result<Option<TaskScript>> {
+        match self.file_path(config).await? {
+            Some(path) => {
+                self.ensure_linked_script_can_run(&path)?;
+                Ok(Some(TaskScript::read(path)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The task's usage spec, for reading its argument values. Its `run` scripts render only
+    /// so that `arg()`, `option()` and `flag()` declare their args, and one that fails to
+    /// render is left for the run to report: before the task runs (to render `sources`,
+    /// `outputs` or dependencies) its own `tools` are not installed yet, so a script that
+    /// reads `{{ tools.<name> }}` cannot render (#16234).
+    pub(crate) async fn parse_usage_spec_for_values(
+        &self,
+        config: &Arc<Config>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+    ) -> Result<usage::Spec> {
+        let file = self.read_script_to_run(config).await?;
+        self.parse_usage_spec_for_values_from(config, env, extras, file)
+            .await
+    }
+
+    /// [`Self::parse_usage_spec_for_values`] read from `file`, the script [`Self::file_path`]
+    /// resolved and already read, for a caller that checked that text before the parse.
+    async fn parse_usage_spec_for_values_from(
+        &self,
+        config: &Arc<Config>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+        file: Option<TaskScript>,
+    ) -> Result<usage::Spec> {
+        let parse = self.parse_usage_spec_with_file_unscoped(config, None, env, extras, file, true);
+        Ok(in_task_template_scope(self.is_operators(), parse).await?.0)
+    }
+
+    /// [`Self::parse_usage_spec_with_vars`] with `file`, the script [`Self::file_path`]
+    /// resolved and already read, for a caller that checked that text before the parse.
+    async fn parse_usage_spec_with_file(
+        &self,
+        config: &Arc<Config>,
+        cwd: Option<PathBuf>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+        file: Option<TaskScript>,
+    ) -> Result<(usage::Spec, Vec<String>)> {
+        let parse = self.parse_usage_spec_with_file_unscoped(config, cwd, env, extras, file, false);
+        in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    async fn parse_usage_spec_with_file_unscoped(
+        &self,
+        config: &Arc<Config>,
+        cwd: Option<PathBuf>,
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+        file: Option<TaskScript>,
+        spec_only: bool,
     ) -> Result<(usage::Spec, Vec<String>)> {
         let mut env = env.clone();
         if !self.raw_args {
             clear_usage_env(&mut env);
         }
-        let (mut spec, scripts) = if let Some(file) = self.file_path(config).await? {
-            let include_env = self.usage_include_env(config, &file);
+        let (mut spec, scripts) = if let Some(file) = file {
+            let include_env = self.usage_include_env(config, &file.path);
             let inherited = TaskScriptParser::new(match cwd.clone() {
                 Some(cwd) => Some(cwd),
                 None => self.dir(config).await?,
@@ -2033,7 +2570,8 @@ impl Task {
             .render_inherited_usage(config, self, false, Some(&env))
             .await?;
             (
-                parse_task_script_usage_or_warn(&file, Some(&include_env), &inherited),
+                // running the task is the consent to read what its spec includes
+                parse_task_script_usage_or_warn(&file, Some(&include_env), &inherited, true),
                 vec![],
             )
         } else {
@@ -2043,8 +2581,9 @@ impl Task {
                 None => self.dir(config).await?,
             };
             let (scripts, spec) = self
-                .make_script_parser(config, parser_dir, extra_vars)
+                .make_script_parser(config, parser_dir, extras)
                 .await
+                .with_spec_only(spec_only)
                 .parse_run_scripts(config, self, &scripts_only, &env)
                 .await?;
             (spec, scripts)
@@ -2064,7 +2603,7 @@ impl Task {
         &self,
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
     ) -> TaskScriptParser {
         let parser = TaskScriptParser::new(cwd);
         // Skipped for a task with no sources: `task_source_files()` returns an
@@ -2073,6 +2612,11 @@ impl Task {
         // that the task would not otherwise pay for.
         let parser = if self.sources.is_empty() {
             parser
+        } else if self.run_phase == TaskRunPhase::Script {
+            match &self.parallel_parent.source_baseline {
+                Some(baseline) => parser.with_baseline(baseline.clone()),
+                None => parser,
+            }
         } else {
             match task_source_checker::source_baseline_path(self, config).await {
                 Ok(baseline) => parser.with_baseline(baseline),
@@ -2087,15 +2631,46 @@ impl Task {
                 }
             }
         };
-        match extra_vars {
-            Some(vars) => parser.with_extra_vars(vars),
-            None => parser,
-        }
+        parser.with_extras(extras)
     }
 
     /// Parse usage spec for display purposes without expensive environment rendering
     pub async fn parse_usage_spec_for_display(&self, config: &Arc<Config>) -> Result<usage::Spec> {
-        self.parse_usage_spec_for_display_inner(config, false).await
+        Ok(self
+            .parse_usage_spec_for_display_inner(config, false)
+            .await?
+            .0)
+    }
+
+    /// [`Self::parse_usage_spec_for_display`] read from `file`, the script
+    /// [`Self::file_path`] already resolved, so a caller that trust-checked that path parses
+    /// the same script rather than whatever the `file` template yields the second time.
+    async fn parse_usage_spec_for_display_from(
+        &self,
+        config: &Arc<Config>,
+        file: Option<TaskScript>,
+    ) -> Result<usage::Spec> {
+        Ok(self
+            .parse_usage_spec_for_display_with_file(config, false, file)
+            .await?
+            .0)
+    }
+
+    /// [`Self::parse_usage_spec_for_display`], and whether the task is trusted to run the
+    /// commands its spec names (`complete run=`, `mount`), decided for the script the spec was
+    /// read from.
+    pub async fn parse_usage_spec_for_completion(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<(usage::Spec, bool)> {
+        let (spec, trusted) = self
+            .parse_usage_spec_for_display_inner(config, false)
+            .await?;
+        let trusted = match trusted {
+            Some(trusted) => trusted,
+            None => self.is_trusted(config).await,
+        };
+        Ok((spec, trusted))
     }
 
     /// Parse usage spec like [`Self::parse_usage_spec_for_display`], except that a file task
@@ -2105,36 +2680,113 @@ impl Task {
         &self,
         config: &Arc<Config>,
     ) -> Result<usage::Spec> {
-        self.parse_usage_spec_for_display_inner(config, true).await
+        Ok(self
+            .parse_usage_spec_for_display_inner(config, true)
+            .await?
+            .0)
     }
 
+    /// The spec, and for a task with a `file`, whether the task is trusted to read that script.
     async fn parse_usage_spec_for_display_inner(
         &self,
         config: &Arc<Config>,
         strict: bool,
-    ) -> Result<usage::Spec> {
+    ) -> Result<(usage::Spec, Option<bool>)> {
+        let file = match self.read_script_for_inspection(config, strict).await {
+            Ok(file) => file,
+            // Like a broken spec: a `file` template that does not render must not break the
+            // listing and completion of every other task. `mise tasks validate` reports it.
+            Err(err) if !strict => {
+                warn!("task {}: {err:#}", self.name);
+                let mut spec = usage::Spec::default();
+                self.populate_spec_metadata(&mut spec);
+                self.populate_usage_about(&mut spec);
+                return Ok((spec, None));
+            }
+            Err(err) => return Err(err),
+        };
+        self.parse_usage_spec_for_display_with_file(config, strict, file)
+            .await
+    }
+
+    /// The script [`Self::file_path`] resolves to, read for a command that looks at the task
+    /// without running it: listing, completion, `mise tasks info`, `mise tasks deps` and
+    /// `mise tasks validate`. `None` for a task with no `file`.
+    ///
+    /// A script the run refuses ([`Self::ensure_linked_script_can_run`]) is not read for them
+    /// either. With `strict`, as `mise tasks validate` checks the spec, the refusal is the
+    /// error. Otherwise the task shows no usage spec, as a script with no `#USAGE` lines would.
+    async fn read_script_for_inspection(
+        &self,
+        config: &Arc<Config>,
+        strict: bool,
+    ) -> Result<Option<TaskScript>> {
+        let Some(path) = self.file_path(config).await? else {
+            return Ok(None);
+        };
+        match self.ensure_linked_script_can_run(&path) {
+            Ok(()) => Ok(Some(TaskScript::read(path))),
+            Err(err) if strict => Err(err),
+            Err(err) => {
+                debug!("not reading the script of task {}: {err:#}", self.name);
+                Ok(Some(TaskScript::refused(path)))
+            }
+        }
+    }
+
+    async fn parse_usage_spec_for_display_with_file(
+        &self,
+        config: &Arc<Config>,
+        strict: bool,
+        file: Option<TaskScript>,
+    ) -> Result<(usage::Spec, Option<bool>)> {
+        let parse = self.parse_usage_spec_for_display_with_file_unscoped(config, strict, file);
+        in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    async fn parse_usage_spec_for_display_with_file_unscoped(
+        &self,
+        config: &Arc<Config>,
+        strict: bool,
+        file: Option<TaskScript>,
+    ) -> Result<(usage::Spec, Option<bool>)> {
         // The directory only feeds script parsing here. A broken `dir` template is reported
         // by `mise tasks validate` and when the task runs, so it does not fail the spec.
         let dir = self.dir(config).await.unwrap_or(None);
-        let mut spec = if let Some(file) = self.file_path(config).await? {
-            let env = self.usage_include_env(config, &file);
+        let mut file_trusted = None;
+        let mut spec = if let Some(file) = file {
+            let env = self.usage_include_env(config, &file.path);
             let inherited = TaskScriptParser::new(dir.clone())
                 .render_inherited_usage(config, self, false, None)
                 .await?;
+            // Listing, completing and validating a task are not consent to read the files
+            // its spec names. The text checked is the text parsed.
+            let trusted = self.is_trusted_to_read_script(config, &file);
+            file_trusted = Some(trusted);
             if strict {
-                parse_task_script_usage_checked(&file, Some(&env), &inherited)?
+                parse_task_script_usage_checked(&file, Some(&env), &inherited, trusted)?
             } else {
-                parse_task_script_usage_or_warn(&file, Some(&env), &inherited)
+                parse_task_script_usage_or_warn(&file, Some(&env), &inherited, trusted)
             }
         } else {
             let scripts_only = self.run_script_strings();
-            TaskScriptParser::new(dir)
+            let parsed = TaskScriptParser::new(dir)
                 .parse_run_scripts_for_spec_only(config, self, &scripts_only)
-                .await?
+                .await;
+            match parsed {
+                Ok(spec) => spec,
+                // Like a file task's broken `#USAGE`: one bad spec must not break the
+                // completion and docs of every other task.
+                Err(err) if !strict => {
+                    warn!("{err}");
+                    usage::Spec::default()
+                }
+                Err(err) => return Err(err),
+            }
         };
         self.populate_spec_metadata(&mut spec);
         self.populate_usage_about(&mut spec);
-        Ok(spec)
+        Ok((spec, file_trusted))
     }
 
     /// Parse usage metadata without resolving task- or subproject-specific
@@ -2144,12 +2796,24 @@ impl Task {
         &self,
         config: &Arc<Config>,
     ) -> Result<usage::Spec> {
+        let parse = self.parse_usage_spec_for_preflight_unscoped(config);
+        in_task_template_scope(self.is_operators(), parse).await
+    }
+
+    async fn parse_usage_spec_for_preflight_unscoped(
+        &self,
+        config: &Arc<Config>,
+    ) -> Result<usage::Spec> {
         let mut spec = if let Some(file) = self.file_path_raw() {
+            // a script the run would refuse is not read, nor is what its spec includes
+            self.ensure_linked_script_can_run(&file)?;
             let env = self.usage_include_env(config, &file);
             let inherited = TaskScriptParser::new(self.config_root.clone())
                 .render_inherited_usage(config, self, true, None)
                 .await?;
-            parse_task_script_usage_or_warn(&file, Some(&env), &inherited)
+            // preflight is part of the run
+            let script = TaskScript::read(file);
+            parse_task_script_usage_or_warn(&script, Some(&env), &inherited, true)
         } else {
             let scripts_only = self.run_script_strings();
             TaskScriptParser::new(self.config_root.clone())
@@ -2186,17 +2850,53 @@ impl Task {
         TaskScriptParser::new(self.config_root.clone()).validate_template_syntax(self, input)
     }
 
+    /// The task's `run` scripts rendered with `args`, in the scope of [`Self::render`].
+    /// `run_shell` is `mise run --shell`, which runs a script with no shebang when the task sets
+    /// no `shell`; the template functions quote their values for the shell that reads the script.
     pub(crate) async fn render_run_scripts_with_args(
         &self,
         config: &Arc<Config>,
         cwd: Option<PathBuf>,
         args: &[String],
         env: &EnvMap,
-        extra_vars: Option<IndexMap<String, String>>,
+        extras: TaskTemplateExtras,
+        run_shell: Option<String>,
     ) -> Result<Vec<(String, Vec<String>)>> {
-        let (spec, scripts) = self
-            .parse_usage_spec_with_vars(config, cwd.clone(), env, extra_vars.clone())
-            .await?;
+        let render =
+            self.render_run_scripts_with_args_unscoped(config, cwd, args, env, extras, run_shell);
+        in_task_template_scope(self.is_operators(), render).await
+    }
+
+    async fn render_run_scripts_with_args_unscoped(
+        &self,
+        config: &Arc<Config>,
+        cwd: Option<PathBuf>,
+        args: &[String],
+        env: &EnvMap,
+        extras: TaskTemplateExtras,
+        run_shell: Option<String>,
+    ) -> Result<Vec<(String, Vec<String>)>> {
+        let parsed = self
+            .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
+            .await;
+        let (spec, scripts) = match parsed {
+            Ok(parsed) => parsed,
+            // A task that bypasses the usage parser never uses its spec, so a broken one
+            // (a missing `include`, a parse error) must not keep the task from running.
+            Err(err) if self.should_bypass_usage_parser() => {
+                let mut without_usage = self.clone();
+                without_usage.usage = String::new();
+                let fallback = without_usage
+                    .parse_usage_spec_with_vars(config, cwd.clone(), env, extras.clone())
+                    .await
+                    .map_err(|retry_err| {
+                        eyre!("{retry_err}\n\nthe task's usage spec also failed to load:\n{err}")
+                    })?;
+                warn!("{err}");
+                fallback
+            }
+            Err(err) => return Err(err),
+        };
         // Skip the usage parser entirely when the task opts into raw arg
         // passthrough, or when the user explicitly asked for `--help`/`-h`
         // to reach the underlying command via `mise run task -- --help`.
@@ -2213,8 +2913,9 @@ impl Task {
             };
             let scripts_only = self.run_script_strings();
             let scripts = self
-                .make_script_parser(config, parser_dir, extra_vars)
+                .make_script_parser(config, parser_dir, extras)
                 .await
+                .with_run_shell(run_shell)
                 .parse_run_scripts_with_args(config, self, &scripts_only, &env, &args, &spec)
                 .await?;
             Ok(scripts.into_iter().map(|s| (s, vec![])).collect())
@@ -2223,8 +2924,11 @@ impl Task {
                 .iter()
                 .enumerate()
                 .map(|(i, script)| {
-                    // only pass args to the last script if no formal args are defined
-                    match i == self.run_script_strings().len() - 1 {
+                    // only pass args to the last script if no formal args are defined,
+                    // and never to a `{ parallel = [...] }` script
+                    match i == self.run_script_strings().len() - 1
+                        && self.run_phase != TaskRunPhase::Script
+                    {
                         true => (script.clone(), args.iter().cloned().collect_vec()),
                         false => (script.clone(), vec![]),
                     }
@@ -2249,13 +2953,16 @@ impl Task {
     }
 
     pub async fn dir(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
+        // A `dir` rendered at load is a path, never template source. A default taken from
+        // `task_config` below has not been rendered yet and is rendered here, once.
+        let rendered = self.dir.is_some() && self.dir_rendered;
         let dir = self.dir.clone().or_else(|| {
             self.cf(config)
                 .as_ref()
                 .and_then(|cf| cf.task_config().dir.clone())
         });
         if let Some(dir) = dir {
-            let dir = if contains_template_syntax(&dir) {
+            let dir = if !rendered && contains_template_syntax(&dir) {
                 let config_root = self.config_root.clone().unwrap_or_default();
                 let mut tera = get_tera(Some(&config_root));
                 let tera_ctx = self.tera_ctx(config).await?;
@@ -2284,10 +2991,27 @@ impl Task {
         }
     }
 
+    /// The script the task's `file` names. Its template is rendered in the task's template scope
+    /// ([`in_task_template_scope`]), so the path a trust check judges, the one the spec is read
+    /// from and the one that runs are the same, whichever command asks.
     pub(crate) async fn file_path(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
+        in_task_template_scope(self.is_operators(), self.file_path_unscoped(config)).await
+    }
+
+    /// Whether the task's `file` is a template, which [`Self::file_path`] renders. A script
+    /// found in a task directory is named by the path it was found at, whatever is in it.
+    pub(crate) fn file_is_template(&self) -> bool {
+        !self.file_from_discovery
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| contains_template_syntax(&file.to_string_lossy()))
+    }
+
+    async fn file_path_unscoped(&self, config: &Arc<Config>) -> Result<Option<PathBuf>> {
         if let Some(file) = &self.file {
             let file_str = file.to_string_lossy().to_string();
-            let rendered = if !self.file_from_discovery && contains_template_syntax(&file_str) {
+            let rendered = if self.file_is_template() {
                 let config_root = self.config_root.clone().unwrap_or_default();
                 let mut tera = get_tera(Some(&config_root));
                 let tera_ctx = self.tera_ctx(config).await?;
@@ -2561,6 +3285,26 @@ impl Task {
         Ok(vars)
     }
 
+    /// Merge this task's own `vars` into the `vars` already in `tera_ctx`, so the task's
+    /// `env` can read them with `{{ vars.X }}` the same way its `run` script does.
+    pub(crate) async fn insert_task_vars(
+        &self,
+        config: &Arc<Config>,
+        tera_ctx: &mut tera::Context,
+    ) -> Result<()> {
+        let task_vars = self.resolve_task_vars(config, tera_ctx).await?;
+        if task_vars.is_empty() {
+            return Ok(());
+        }
+        let mut vars: IndexMap<String, String> = tera_ctx
+            .get("vars")
+            .and_then(|v| serde::Deserialize::deserialize(v.clone()).ok())
+            .unwrap_or_default();
+        vars.extend(task_vars);
+        tera_ctx.insert("vars", &vars);
+        Ok(())
+    }
+
     pub fn cf<'a>(&'a self, config: &'a Config) -> Option<&'a Arc<dyn ConfigFile>> {
         // For monorepo tasks, use the stored config file reference
         if let Some(ref cf) = self.cf {
@@ -2711,6 +3455,7 @@ impl Task {
         }
         if other.dir.is_some() {
             self.dir = other.dir;
+            self.dir_rendered = other.dir_rendered;
         }
         merge_bool(&mut self.hide, other.hide, other.toml_bool_presence.hide);
         merge_bool(&mut self.raw, other.raw, other.toml_bool_presence.raw);
@@ -2752,8 +3497,11 @@ impl Task {
             self.outputs = other.outputs;
             self.raw_outputs = other.raw_outputs;
         }
-        if other.cache.is_some() {
-            self.cache = other.cache;
+        if let Some(mut cache) = other.cache {
+            // `cache.sandbox` is a sandbox field like the ones below: the
+            // overlay can ask for it, and cannot drop what the file asked for.
+            cache.sandbox |= self.cache.as_ref().is_some_and(|base| base.sandbox);
+            self.cache = Some(cache);
         }
         if other.rust_cache.is_some() {
             self.rust_cache = other.rust_cache;
@@ -2785,9 +3533,11 @@ impl Task {
         self.deny_write |= other.deny_write;
         self.deny_net |= other.deny_net;
         self.deny_env |= other.deny_env;
+        self.deny_unix |= other.deny_unix;
         self.allow_read.extend(other.allow_read);
         self.allow_write.extend(other.allow_write);
         self.allow_net.extend(other.allow_net);
+        self.allow_unix.extend(other.allow_unix);
         self.allow_env.extend(other.allow_env);
         self.pass_through_env.extend(other.pass_through_env);
     }
@@ -2831,6 +3581,8 @@ impl Task {
                 .is_some_and(|s| contains_template_syntax(s))
             || self.allow_read.iter().any(|p| path_contains_template(p))
             || self.allow_write.iter().any(|p| path_contains_template(p))
+            || matches!(&self.lock, Some(TaskLock::Names(names)) if names.iter().any(|n| contains_template_syntax(&n.name)))
+            || self.allow_unix.iter().any(|p| path_contains_template(p))
             || tools_have_template
     }
 
@@ -2861,6 +3613,11 @@ impl Task {
     }
 
     pub(crate) async fn render(&mut self, config: &Arc<Config>, config_root: &Path) -> Result<()> {
+        let operators = self.is_operators();
+        in_task_template_scope(operators, self.render_fields(config, config_root)).await
+    }
+
+    async fn render_fields(&mut self, config: &Arc<Config>, config_root: &Path) -> Result<()> {
         if !self.has_render_templates() {
             self.store_raw_render_inputs();
             self.parse_plain_depends()?;
@@ -2899,10 +3656,12 @@ impl Task {
         // reported where the task is used (`Task::dir`) or by `mise tasks validate`,
         // instead of failing every task command.
         if let Some(dir) = &mut self.dir
+            && !self.dir_rendered
             && contains_template_syntax(dir)
             && let Ok(rendered) = render_str(&mut tera, dir, &tera_ctx)
         {
             *dir = rendered;
+            self.dir_rendered = true;
         }
         if let Some(shell) = &mut self.shell
             && contains_template_syntax(shell)
@@ -2913,6 +3672,24 @@ impl Task {
             && contains_template_syntax(timeout)
         {
             *timeout = render_str(&mut tera, timeout, &tera_ctx)?;
+        }
+        if let Some(TaskLock::Names(names)) = &mut self.lock {
+            // Render and check every name before storing any, so a failure leaves the lock as
+            // it was for a caller that keeps the task.
+            let mut rendered_names = Vec::with_capacity(names.len());
+            for lock in names.iter() {
+                if contains_template_syntax(&lock.name) {
+                    let rendered = render_str(&mut tera, &lock.name, &tera_ctx)?;
+                    TaskLock::validate_name(&rendered).map_err(|e| eyre!("{}: {e}", self.name))?;
+                    rendered_names.push(NamedLock {
+                        name: rendered,
+                        ..lock.clone()
+                    });
+                } else {
+                    rendered_names.push(lock.clone());
+                }
+            }
+            *names = rendered_names;
         }
         let mut render_sandbox_paths = |paths: &mut Vec<PathBuf>| -> Result<()> {
             let mut rendered = Vec::with_capacity(paths.len());
@@ -2936,9 +3713,11 @@ impl Task {
         // the restriction.
         self.deny_read |= !self.allow_read.is_empty();
         self.deny_write |= !self.allow_write.is_empty();
+        self.deny_unix |= !self.allow_unix.is_empty();
         // Tilde expansion is applied later when task and CLI sandbox paths are normalized.
         render_sandbox_paths(&mut self.allow_read)?;
         render_sandbox_paths(&mut self.allow_write)?;
+        render_sandbox_paths(&mut self.allow_unix)?;
         for tool in self.tools.values_mut() {
             tool.render_templates(&mut tera, &tera_ctx)?;
         }
@@ -2971,6 +3750,17 @@ impl Task {
     }
 
     pub async fn render_runtime_templates_with_usage(
+        &mut self,
+        config: &Arc<Config>,
+        usage_values: &IndexMap<String, tera::Value>,
+    ) -> Result<()> {
+        // In the same scope as `render`, for the templates deferred until its usage args are
+        // known.
+        let operators = self.is_operators();
+        in_task_template_scope(operators, self.render_usage_fields(config, usage_values)).await
+    }
+
+    async fn render_usage_fields(
         &mut self,
         config: &Arc<Config>,
         usage_values: &IndexMap<String, tera::Value>,
@@ -3079,6 +3869,7 @@ impl Task {
         if let Some(root) = &config.project_root {
             tera_ctx.insert("config_root", &root.to_string_lossy());
         }
+        self.insert_task_vars(config, &mut tera_ctx).await?;
 
         // Convert task env directives to (EnvDirective, PathBuf) pairs
         // Use the config file path as source for proper path resolution
@@ -3138,9 +3929,10 @@ impl Task {
         }
         env_remove.extend(env_results.env_remove);
 
-        // Apply path additions from _.path directives
+        // Apply path additions from _.path directives. `env` holds the PATH the toolset built,
+        // whose command wrappers stay ahead of the task's own directories.
         if !env_results.env_paths.is_empty() {
-            let mut path_env = PathEnv::from_iter(env::split_paths(
+            let mut path_env = PathEnv::from_child_path(env::split_paths(
                 &env.get(&*env::PATH_KEY).cloned().unwrap_or_default(),
             ));
             for path in env_results.env_paths {
@@ -3454,19 +4246,64 @@ fn match_tasks_with_context(
     td: &TaskDep,
     parent_task: Option<&Task>,
 ) -> Result<Vec<Task>> {
-    let resolved_pattern = resolve_task_pattern(&td.task, parent_task);
-    let matches = tasks
-        .get_matching(&resolved_pattern)?
+    // A dependency that names only tags selects from every task, like `mise run --tag`. It reads
+    // the task map directly: an alias is not a pattern, so no lookup may answer for `**`.
+    let tag_only = td.task.is_empty() && !td.tags.is_empty();
+    let resolved_pattern = if tag_only {
+        String::new()
+    } else {
+        resolve_task_pattern(&td.task, parent_task)
+    };
+    let mut candidates: Vec<&Task> = if tag_only {
+        tasks.values().copied().unique().collect()
+    } else {
+        tasks
+            .get_matching(&resolved_pattern)?
+            .into_iter()
+            .copied()
+            .collect()
+    };
+    // A bare name in a monorepo task resolves to the parent's project first. When no task there
+    // has that name, fall back to the unscoped name so global tasks stay reachable (#15811).
+    if candidates.is_empty()
+        && !tag_only
+        && resolved_pattern != td.task
+        && !td.task.starts_with(['/', ':', '.'])
+        && !is_workspace_project_task(&td.task)
+    {
+        // Match only unscoped tasks: `get_matching` retries a grouped name with `//` prepended
+        // when the map has monorepo keys, which would run another project's task.
+        let unscoped: BTreeMap<String, &Task> = tasks
+            .iter()
+            .filter(|(k, t)| {
+                // A scoped task is also keyed by its unscoped aliases, so check its name too.
+                !k.starts_with("//")
+                    && !is_workspace_project_task(k)
+                    && !t.name.starts_with("//")
+                    && !is_workspace_project_task(&t.name)
+            })
+            .map(|(k, t)| (k.clone(), *t))
+            .collect();
+        candidates = unscoped
+            .get_matching(&td.task)?
+            .into_iter()
+            .copied()
+            .collect();
+    }
+    let matches = candidates
         .into_iter()
+        .filter(|t| td.tags.is_empty() || t.has_any_tag(&td.tags))
         .map(|t| {
-            let mut t = (*t).clone();
+            let mut t = t.clone();
             t.args = td.args.clone();
-            // Apply env vars from dependency - these affect task identity/deduplication
+            // Apply env vars from dependency - these affect task identity/deduplication.
+            // The declaring task rendered their templates (`TaskDep::render`), so the
+            // dependency does not render the result again.
             if !td.env.is_empty() {
                 let env_directives: Vec<EnvDirective> = td
                     .env
                     .iter()
-                    .map(|(k, v)| EnvDirective::Val(k.clone(), v.clone(), Default::default()))
+                    .map(|(k, v)| EnvDirective::rendered(k.clone(), v.clone(), Rendered::Templates))
                     .collect();
                 t = t.with_dependency_env(&env_directives);
                 if let Some(config_root) = &t.config_root {
@@ -3483,7 +4320,17 @@ fn match_tasks_with_context(
         })
         .collect::<Result<Vec<_>>>()?;
     if matches.is_empty() && !td.optional {
-        let mut err_msg = format!("task not found: {}", td.task);
+        let mut err_msg = if td.tags.is_empty() {
+            format!("task not found: {}", td.task)
+        } else if td.task.is_empty() {
+            format!("no task has the tag: {}", td.tags.join(", "))
+        } else {
+            format!(
+                "no task matching {} has the tag: {}",
+                td.task,
+                td.tags.join(", ")
+            )
+        };
 
         // In monorepo mode, suggest similar tasks using fuzzy matching
         if resolved_pattern.starts_with("//") {
@@ -3556,6 +4403,7 @@ impl Task {
             env: decl.env,
             vars: decl.vars,
             dir: decl.dir,
+            dir_rendered: false,
             hide: decl.hide.unwrap_or(false),
             // Where the task was loaded from decides this, never the declaration: a
             // project task that says `global = true` would otherwise pass for a global
@@ -3588,9 +4436,11 @@ impl Task {
             deny_write: decl.deny_write,
             deny_net: decl.deny_net,
             deny_env: decl.deny_env,
+            deny_unix: decl.deny_unix,
             allow_read: decl.allow_read,
             allow_write: decl.allow_write,
             allow_net: decl.allow_net,
+            allow_unix: decl.allow_unix,
             allow_env: decl.allow_env,
             pass_through_env: decl.pass_through_env,
             extends: decl.extends,
@@ -3604,6 +4454,7 @@ impl Default for Task {
     fn default() -> Self {
         Task {
             run_phase: TaskRunPhase::Normal,
+            parallel_parent: ParallelParent::default(),
             name: "".to_string(),
             display_name: "".to_string(),
             description: "".to_string(),
@@ -3628,6 +4479,7 @@ impl Default for Task {
             overlay_vars: vec![],
             toml_bool_presence: Default::default(),
             dir: None,
+            dir_rendered: false,
             hide: false,
             global: false,
             raw: false,
@@ -3651,6 +4503,7 @@ impl Default for Task {
             args: vec![],
             file: None,
             file_from_discovery: false,
+            package_root: None,
             is_toml_include: false,
             name_from_file: false,
             config_precedence: usize::MAX,
@@ -3666,9 +4519,11 @@ impl Default for Task {
             deny_write: false,
             deny_net: false,
             deny_env: false,
+            deny_unix: false,
             allow_read: vec![],
             allow_write: vec![],
             allow_net: vec![],
+            allow_unix: vec![],
             allow_env: vec![],
             pass_through_env: vec![],
             extends: None,
@@ -3989,7 +4844,10 @@ where
         } else if pat.starts_with(':') {
             // Special case: :task should have been expanded before calling get_matching
             // If we reach here, it means the expansion didn't happen properly
-            bail!("':task' pattern should be expanded before matching")
+            bail!(
+                "task pattern '{pat}' is not valid here; use '{}' to run a task in the current project",
+                pat.trim_start_matches(':')
+            )
         } else {
             pat.to_string()
         };
@@ -4180,28 +5038,123 @@ pub async fn parse_usage_values_from_task(
     config: &Arc<Config>,
     task: &Task,
 ) -> Result<IndexMap<String, tera::Value>> {
+    parse_usage_values(config, task, TaskTemplateExtras::default(), false).await
+}
+
+/// Like [`parse_usage_values_from_task`] for the templated `run` entries of a running task,
+/// whose usage spec renders with the same `extras` as its scripts. A task that bypasses the
+/// usage parser never uses its values, so a spec that fails to load yields none, while
+/// toolset and environment errors still propagate.
+pub(crate) async fn parse_usage_values_for_run_entries(
+    config: &Arc<Config>,
+    task: &Task,
+    extras: TaskTemplateExtras,
+) -> Result<IndexMap<String, tera::Value>> {
+    parse_usage_values(config, task, extras, task.should_bypass_usage_parser()).await
+}
+
+/// Like [`parse_usage_values_from_task`] for a command that builds the dependency graph to
+/// look at it, such as `mise tasks deps`. That is not the run that consents to reading the
+/// files an untrusted task's spec names (see [`refuse_usage_file_reads`]), so such a task's
+/// values come from the spec the listing commands parse, read from the script just checked,
+/// and without the commands that parsing it would run (see [`remove_spec_commands`]).
+pub async fn parse_usage_values_for_inspection(
+    config: &Arc<Config>,
+    task: &Task,
+) -> Result<IndexMap<String, tera::Value>> {
+    // Read once: the text whose trust is checked is the text either parse below reads.
+    let file = task.read_script_for_inspection(config, false).await?;
+    let trusted = match &file {
+        Some(file) => task.is_trusted_to_read_script(config, file),
+        None => task.is_trusted(config).await,
+    };
+    if trusted {
+        let ts = config.get_toolset().await?;
+        let env = ts.full_env(config).await?;
+        let spec = task
+            .parse_usage_spec_for_values_from(config, &env, TaskTemplateExtras::default(), file)
+            .await?;
+        return Ok(usage_values_from_spec(task, &spec));
+    }
+    let mut spec = task.parse_usage_spec_for_display_from(config, file).await?;
+    remove_spec_commands(&mut spec.cmd);
+    Ok(usage_values_from_spec(task, &spec))
+}
+
+async fn parse_usage_values(
+    config: &Arc<Config>,
+    task: &Task,
+    extras: TaskTemplateExtras,
+    tolerate_spec_error: bool,
+) -> Result<IndexMap<String, tera::Value>> {
     let ts = config.get_toolset().await?;
     let env = ts.full_env(config).await?;
-    let (spec, _) = task
-        .parse_usage_spec_with_vars(config, None, &env, None)
-        .await?;
+    let spec = match task.parse_usage_spec_for_values(config, &env, extras).await {
+        Ok(parsed) => parsed,
+        Err(err) if tolerate_spec_error => {
+            trace!("Usage parser bypassed, spec failed to load: {err}");
+            return Ok(IndexMap::new());
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(usage_values_from_spec(task, &spec))
+}
+
+/// Strip from `cmd` everything completing or parsing one of its words would execute: `mount`,
+/// `complete run=`, `complete delegate=` and `choices run=`, through every subcommand and
+/// clause. A task that loaded without trust is inert until `mise run`, and pressing Tab or
+/// looking at the task graph is not that. Names, help, flags and declared choices stay, so the
+/// task still completes.
+///
+/// `choices env=` goes with them. It runs nothing, but it offers the words of a variable of the
+/// user's environment as candidates, and an untrusted config does not get to read the
+/// environment.
+pub fn remove_spec_commands(cmd: &mut usage::SpecCommand) {
+    let executes = |c: &usage::SpecComplete| c.run.is_some() || c.delegate.is_some();
+    cmd.mounts.clear();
+    cmd.complete.retain(|_, complete| !executes(complete));
+    let clause = cmd.clause.as_mut().map(|c| (&mut c.args, &mut c.flags));
+    for (args, flags) in std::iter::once((&mut cmd.args, &mut cmd.flags)).chain(clause) {
+        let flag_args = flags.iter_mut().filter_map(|flag| flag.arg.as_mut());
+        for arg in args.iter_mut().chain(flag_args) {
+            arg.complete.take_if(|complete| executes(complete));
+            if let Some(choices) = &mut arg.choices
+                && (choices.run.is_some() || choices.env().is_some())
+            {
+                choices.run = None;
+                choices.set_env(None);
+                // Without them the declared values are no longer the whole set, and usage
+                // rejects a `choices` that declares nothing at all.
+                choices.strict = false;
+                if choices.choices.is_empty() && choices.details.is_empty() {
+                    arg.choices = None;
+                }
+            }
+        }
+    }
+    for subcommand in cmd.subcommands.values_mut() {
+        remove_spec_commands(subcommand);
+    }
+}
+
+fn usage_values_from_spec(task: &Task, spec: &usage::Spec) -> IndexMap<String, tera::Value> {
     if spec.cmd.args.is_empty() && spec.cmd.flags.is_empty() && spec.cmd.subcommands.is_empty() {
-        return Ok(IndexMap::new());
+        return IndexMap::new();
     }
     // Build args list with empty first element (usage parser expects argv[0] to be the command)
     let args: Vec<String> = once(String::new())
-        .chain(task.args_for_usage_parser(&spec, &task.args))
+        .chain(task.args_for_usage_parser(spec, &task.args))
         .collect();
-    let po = match usage::Parser::new(&spec).parse(&args) {
+    let po = match usage::Parser::new(spec).parse(&args) {
         Ok(po) => po,
         Err(e) => {
             debug!("usage parse failed for task '{}': {e}", task.name);
-            return Ok(IndexMap::new());
+            return IndexMap::new();
         }
     };
-    Ok(TaskScriptParser::make_usage_ctx(&spec, &po)
+    TaskScriptParser::make_usage_ctx(spec, &po)
         .into_iter()
-        .collect())
+        .collect()
 }
 
 #[cfg(test)]
@@ -4520,10 +5473,11 @@ mod tests {
     use indexmap::IndexMap;
     use pretty_assertions::assert_eq;
 
+    use super::TaskCacheConfig;
     #[cfg(unix)]
     use super::TaskConfirm;
     #[cfg(unix)]
-    use super::{TaskCacheConfig, TaskOutput};
+    use super::TaskOutput;
     use super::{
         clear_usage_env, env_contains_key, name_from_path, tera_tag_has_usage_ref,
         tera_template_has_usage_ref,
@@ -4783,6 +5737,51 @@ rust_cache = { unknown = true }
     }
 
     #[test]
+    fn test_merge_toml_overlay_keeps_cache_sandbox() {
+        let cache = |sandbox: bool, env: &[&str]| {
+            Some(TaskCacheConfig {
+                enabled: true,
+                sandbox,
+                env: env.iter().map(|name| name.to_string()).collect(),
+                ..Default::default()
+            })
+        };
+        let merged = |file: Option<TaskCacheConfig>, overlay: Option<TaskCacheConfig>| {
+            let mut file_task = Task {
+                cache: file,
+                ..Default::default()
+            };
+            file_task.merge_toml_overlay(Task {
+                cache: overlay,
+                ..Default::default()
+            });
+            file_task.cache
+        };
+
+        // The overlay replaces the rest of `cache`, and cannot drop the sandbox
+        // the file asked for.
+        assert_eq!(
+            merged(cache(true, &[]), cache(false, &["PROFILE"])),
+            cache(true, &["PROFILE"])
+        );
+        // It can ask for the sandbox itself.
+        assert_eq!(
+            merged(cache(false, &[]), cache(true, &[])),
+            cache(true, &[])
+        );
+        assert_eq!(merged(None, cache(true, &[])), cache(true, &[]));
+        // Without a `cache` of its own it changes nothing.
+        assert_eq!(
+            merged(cache(true, &["PROFILE"]), None),
+            cache(true, &["PROFILE"])
+        );
+        assert_eq!(
+            merged(cache(false, &[]), cache(false, &[])),
+            cache(false, &[])
+        );
+    }
+
+    #[test]
     fn test_clear_usage_env_uses_platform_key_semantics() {
         let mut env = [
             ("usage_model".to_string(), "lower".to_string()),
@@ -4848,6 +5847,35 @@ rust_cache = { unknown = true }
             script,
             "\u{feff}#MISE description=\"a plain task\"\necho hi\n"
         ));
+    }
+
+    #[test]
+    fn task_file_gates_read_every_entry_the_loader_keeps() {
+        use super::{file_declares_secrets, file_has_decoded_template};
+        let toml = Path::new("build.toml");
+        let template = "description = \"\\u007b\\u007b exec(command='x') \\u007d\\u007d\"\n";
+        // The loader reads each of these as tasks and renders the template, whatever
+        // `toml::Value` makes of the document: a date, or an error.
+        for hidden in [
+            "\"$__toml_private_datetime\" = \"1979-05-27\"\n",
+            "\"$__toml_private_datetime\" = \"none\"\n",
+            "\"\\u0024__toml_private_datetime\" = \"1979-05-27\"\n",
+            "hi.run = [{ task = \"build\", x = 9223372036854775808 }]\n",
+        ] {
+            let body = format!("{hidden}\n[build]\nrun = \"cargo build\"\n{template}");
+            assert!(file_has_decoded_template(toml, &body), "{body}");
+            let body = format!("{hidden}\n[build]\nrun = \"cargo build\"\nsecrets = [\"A\"]\n");
+            assert!(file_declares_secrets(toml, &body), "{body}");
+        }
+        // the marker as the first key of a nested table
+        let body = "[build]\nrun = \"cargo build\"\n[build.env]\n\"$__toml_private_datetime\" = \"1979-05-27\"\nX = \"\\u007b\\u007b exec(command='x') \\u007d\\u007d\"\n";
+        assert!(file_has_decoded_template(toml, body), "{body}");
+        // a real date is still no template, and a file the parser rejects does not load
+        assert!(!file_has_decoded_template(
+            toml,
+            "[build]\nrun = \"cargo build\"\nwhen = 1979-05-27\n"
+        ));
+        assert!(!file_has_decoded_template(toml, "[build\n"));
     }
 
     #[test]
@@ -4951,6 +5979,26 @@ exec shapeme "$@"
         assert!(err.to_string().contains("larger than 16 MiB"), "{err}");
     }
 
+    /// Each error the parser recovers from quotes its whole line, so a spec that is one line
+    /// of errors renders only the first few of them.
+    #[test]
+    fn test_usage_spec_error_renders_only_the_first_few() {
+        let spec = "a=;".repeat(1000);
+        let err = super::parse_task_usage_field("build", &spec, true).unwrap_err();
+        let rendered = err.to_string();
+        assert!(rendered.contains("invalid usage spec for task 'build'"));
+        assert_eq!(rendered.matches(&spec).count(), 5, "{}", rendered.len());
+        assert!(
+            rendered.contains("and 1995 more errors"),
+            "{}",
+            rendered.len()
+        );
+
+        // A spec with a single error is reported as before.
+        let err = super::parse_task_usage_field("build", "a=", true).unwrap_err();
+        assert!(!err.to_string().contains("more errors"), "{err}");
+    }
+
     #[test]
     fn test_parse_task_script_usage_resolves_relative_includes() {
         let dir = tempfile::tempdir().unwrap();
@@ -4967,6 +6015,97 @@ exec shapeme "$@"
 
         assert_eq!(spec.cmd.flags.len(), 1);
         assert_eq!(spec.cmd.flags[0].long, ["release"]);
+    }
+
+    /// An untrusted task's spec is parsed to list and complete it, and the usage parser
+    /// reads the files a spec names while it parses: a file that is not a spec is quoted in
+    /// the error, and one that includes itself never returns.
+    #[test]
+    fn test_untrusted_usage_spec_reads_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("netrc");
+        let looping = dir.path().join("loop.usage.kdl");
+        std::fs::write(&secret, "machine example.com password hunter2\n").unwrap();
+        std::fs::write(&looping, "include file=\"loop.usage.kdl\"\n").unwrap();
+        let specs = [
+            format!("include file={secret:?}"),
+            format!("include file={looping:?}"),
+            // a node name can be written as a string, with escapes
+            format!("\"incl\\u{{75}}de\" file={secret:?}"),
+            format!("output \"json\" {{\n  schema file={secret:?}\n}}"),
+            format!("cmd \"sub\" {{\n  output \"json\" {{\n    schema file={secret:?}\n  }}\n}}"),
+        ];
+        for spec in &specs {
+            let err = super::parse_task_usage_field("build", spec, false).unwrap_err();
+            let err = format!("{err:?}");
+            assert!(err.contains("mise trust"), "{spec}: {err}");
+            assert!(!err.contains("hunter2"), "{spec}: {err}");
+
+            let task = dir.path().join("build");
+            let lines: String = spec.lines().map(|l| format!("#USAGE {l}\n")).collect();
+            std::fs::write(&task, format!("#!/usr/bin/env bash\n{lines}")).unwrap();
+            let err = super::parse_task_script_usage_with_env(&task, None, "", false).unwrap_err();
+            let err = super::render_usage_err(err);
+            assert!(err.contains("mise trust"), "{spec}: {err}");
+            assert!(!err.contains("hunter2"), "{spec}: {err}");
+        }
+        // the same specs are read for a trusted task, and one with nothing to read is fine
+        assert!(super::parse_task_usage_field("build", &specs[3], true).is_ok());
+        let spec = super::parse_task_usage_field("build", "flag \"--release\"", false).unwrap();
+        assert_eq!(spec.cmd.flags[0].long, ["release"]);
+    }
+
+    /// When mise finds no usage text, usage-lib is asked to look by its own rules. A bare
+    /// `#MISE` line is (empty) usage text to mise, which stops at the code after it, while
+    /// usage-lib reads on to the `#USAGE` line. What it finds is checked like mise's own: an
+    /// untrusted task keeps its flags, but not a file the spec names.
+    #[test]
+    fn test_untrusted_usage_spec_is_not_left_to_usage_lib() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("netrc");
+        let task = dir.path().join("build");
+        std::fs::write(&secret, "machine example.com password hunter2\n").unwrap();
+        std::fs::write(
+            &task,
+            format!("#!/usr/bin/env bash\n#MISE\ntrue\n#USAGE include file={secret:?}\n"),
+        )
+        .unwrap();
+
+        let err = super::parse_task_script_usage_with_env(&task, None, "", true).unwrap_err();
+        assert!(super::render_usage_err(err).contains("hunter2"));
+        let err = super::parse_task_script_usage_with_env(&task, None, "", false).unwrap_err();
+        let err = super::render_usage_err(err);
+        assert!(!err.contains("hunter2"), "{err}");
+
+        std::fs::write(
+            &task,
+            "#!/usr/bin/env bash\n#MISE\ntrue\n#USAGE flag \"--late\"\n",
+        )
+        .unwrap();
+        let spec = super::parse_task_script_usage_with_env(&task, None, "", false).unwrap();
+        assert_eq!(spec.bin, "build");
+        assert_eq!(spec.cmd.flags[0].long, ["late"]);
+    }
+
+    #[test]
+    fn test_usage_lib_script_rules_are_usage_libs() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("build");
+        for text in [
+            "#!/usr/bin/env bash\n#MISE\ntrue\n#USAGE flag \"--late\"\n",
+            "#!/usr/bin/env bash\n#USAGE flag \"--a\"\n#\n#USAGE flag \"--b\"\necho\n#USAGE flag \"--c\"\n",
+            "#!/usr/bin/env node\n//USAGE arg \"<x>\"\n// [USAGE] flag \"--y\"\n",
+            ":: [USAGE] bin \"other\"\n::USAGE name \"n\"\n",
+            "#USAGE\n#USAGE flag \"--empty-first\"\n",
+            "#!/bin/sh\necho no usage here\n",
+            "",
+        ] {
+            std::fs::write(&script, text).unwrap();
+            let theirs = usage::Spec::parse_script(&script).unwrap();
+            let ours = super::parse_usage_lib_script(&script, text).unwrap();
+            assert_eq!(ours.to_string(), theirs.to_string(), "{text:?}");
+            assert_eq!((ours.bin, ours.name), (theirs.bin, theirs.name), "{text:?}");
+        }
     }
 
     #[tokio::test]
@@ -5046,6 +6185,16 @@ exec shapeme "$@"
         assert_eq!(spec.cmd.mounts.len(), 2);
         assert_eq!(spec.cmd.mounts[0].run, "first --usage-spec");
         assert_eq!(spec.cmd.mounts[1].run, "second --usage-spec");
+    }
+
+    #[test]
+    fn test_task_usage_comment_extraction_accepts_lua_comments() {
+        let script = "#!/usr/bin/env lua\n--MISE description=\"Say hello\"\n--USAGE arg \"<name>\"\n--USAGE flag \"--loud\"\n\nprint(\"hi\")\n";
+        let raw = super::extract_usage_from_comments(script);
+        assert_eq!(raw, "arg \"<name>\"\nflag \"--loud\"");
+        let entries = super::scan_mise_header_entries(script);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].toml, "description=\"Say hello\"");
     }
 
     #[test]
@@ -5234,6 +6383,20 @@ exec proxy "$@"
         assert_eq!(task.allow_write, vec![crate::env::HOME.join("write")]);
     }
 
+    #[tokio::test]
+    async fn test_render_allow_unix_templates() {
+        let config = Config::get().await.unwrap();
+        let mut task = Task {
+            allow_unix: vec![Path::new("{{ env.HOME }}/agent.sock").into()],
+            ..Default::default()
+        };
+
+        task.render(&config, Path::new(".")).await.unwrap();
+
+        assert_eq!(task.allow_unix, vec![crate::env::HOME.join("agent.sock")]);
+        assert!(task.deny_unix);
+    }
+
     /// A list whose only entry renders to nothing allows no path; it must not
     /// turn the write restriction off.
     #[tokio::test]
@@ -5388,12 +6551,14 @@ exec proxy "$@"
                     args: vec![],
                     env: Default::default(),
                     optional: false,
+                    tags: Default::default(),
                 },
                 TaskDep {
                     task: "post2".to_string(),
                     args: vec![],
                     env: Default::default(),
                     optional: false,
+                    tags: Default::default(),
                 },
             ],
             ..Default::default()
@@ -5407,6 +6572,7 @@ exec proxy "$@"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6072,6 +7238,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6083,6 +7250,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6109,6 +7277,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6120,6 +7289,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6131,6 +7301,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6162,12 +7333,14 @@ echo "hello world"
                     args: vec![],
                     env: Default::default(),
                     optional: false,
+                    tags: Default::default(),
                 },
                 crate::task::task_dep::TaskDep {
                     task: "task_b".to_string(),
                     args: vec![],
                     env: Default::default(),
                     optional: false,
+                    tags: Default::default(),
                 },
             ],
             ..Default::default()
@@ -6180,6 +7353,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6191,6 +7365,7 @@ echo "hello world"
                 args: vec![],
                 env: Default::default(),
                 optional: false,
+                tags: Default::default(),
             }],
             ..Default::default()
         };
@@ -6685,10 +7860,12 @@ echo "hello world"
 #MISE deny_write=true
 #MISE deny_net=true
 #MISE deny_env=true
+#MISE deny_unix=true
 #MISE allow_read=["src"]
 #MISE allow_write=["out"]
 #MISE allow_net=["example.com"]
 #MISE allow_env=["HOME"]
+#MISE allow_unix=["agent.sock"]
 echo "test"
 "#;
         fs::write(&task_file, script_content).unwrap();
@@ -6730,9 +7907,8 @@ echo "test"
             task.cache,
             Some(TaskCacheConfig {
                 enabled: true,
-                audit: false,
                 env: vec!["PROFILE".to_string()],
-                command_inputs: vec![],
+                ..Default::default()
             })
         );
         assert_eq!(task.rust_cache, Some(TaskRustCacheConfig::default()));
@@ -6758,7 +7934,10 @@ echo "test"
         assert_eq!(task.timeout, Some("5m".to_string()));
         assert_eq!(
             task.lock,
-            Some(super::TaskLock::Names(vec!["sim".into(), "test-db".into()]))
+            Some(super::TaskLock::Names(vec![
+                super::NamedLock::new("sim"),
+                super::NamedLock::new("test-db")
+            ]))
         );
         // Where a task was loaded from makes it global, never its own header.
         assert!(!task.global);
@@ -6770,6 +7949,8 @@ echo "test"
         assert_eq!(task.allow_write, [PathBuf::from("out")]);
         assert_eq!(task.allow_net, ["example.com"]);
         assert_eq!(task.allow_env, ["HOME"]);
+        assert!(task.deny_unix);
+        assert_eq!(task.allow_unix, [PathBuf::from("agent.sock")]);
 
         // A header reads every `TaskDecl` key except the ones the file itself provides, so the
         // script above must set each of them.
@@ -6873,7 +8054,18 @@ echo "test"
         for (name, header) in [
             ("confirm", "confirm=1"),
             ("deny-net", "deny_net=\"yes\""),
+            // an allow list implies its deny, so skipping one would skip the sandbox
+            ("allow-read", "allow_read=\".\""),
+            ("allow-write", "allow_write=\"./dist\""),
+            ("allow-net", "allow_net=\"example.com\""),
+            ("allow-env", "allow_env=[1]"),
+            // a template can carry a confirmation prompt or a sandbox restriction
+            ("extends", "extends=[\"safe\"]"),
             ("lock", "lock=1"),
+            (
+                "cache",
+                "cache={enabled=true, sandbox=true, env=\"PROFILE\"}",
+            ),
         ] {
             let task_file = tasks_dir.join(name);
             fs::write(
@@ -7044,6 +8236,21 @@ echo hi
             entries[0].parse_toml().unwrap()["description"].as_str(),
             Some("abc \"\"\" def\nghi")
         );
+    }
+
+    #[test]
+    fn test_scan_mise_header_entries_keeps_a_key_with_no_value() {
+        // With or without a space after the `=`, the line is config that the
+        // TOML parser rejects. Skipping it would drop a `deny_net` silently.
+        for body in [
+            "#MISE deny_net=\n",
+            "#MISE deny_net= \n",
+            "#MISE cache.sandbox =\n",
+        ] {
+            let entries = super::scan_mise_header_entries(body);
+            assert_eq!(entries.len(), 1, "{body:?}");
+            assert!(entries[0].parse_toml().is_err(), "{body:?}");
+        }
     }
 
     #[test]
@@ -7577,6 +8784,182 @@ echo "test"
                 toml::Value::String("tool".to_string()),
                 toml::Value::String("static".to_string()),
             ]))
+        );
+    }
+
+    #[test]
+    fn test_task_tool_substituted_value_stays_data_for_the_backend_render() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::tera::{TeraEngine, render_str};
+
+        let branch = "{{ exec(command='touch RAN') }}";
+        let mut opts = IndexMap::new();
+        opts.insert(
+            "url".to_string(),
+            toml::Value::String("https://e/{{ branch }}".to_string()),
+        );
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.0.0".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("branch", branch);
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let TaskToolValue::Map(map) = &tool else {
+            panic!("tool is a map");
+        };
+        let url = map.opts["url"].as_str().unwrap();
+        // the backend's render gives the substituted value back as text
+        assert_eq!(
+            render_str(&mut tera, url, &context).unwrap(),
+            format!("https://e/{branch}")
+        );
+    }
+
+    /// `install_env` reaches the installer as the task render leaves it, so a substituted value
+    /// arrives as it is, not escaped for a backend render that never happens.
+    #[test]
+    fn test_task_tool_install_env_gets_the_substituted_value() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::config::env_directive::EnvValue;
+        use crate::tera::TeraEngine;
+
+        let mut install_env = toml::map::Map::new();
+        install_env.insert(
+            "FOO".to_string(),
+            toml::Value::String("{{ branch }}".to_string()),
+        );
+        let opts = IndexMap::from([
+            ("install_env".to_string(), toml::Value::Table(install_env)),
+            (
+                "install_env.BAR".to_string(),
+                toml::Value::String("{{ branch }}".to_string()),
+            ),
+        ]);
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.0.0".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("branch", "{{ literal }}");
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let arg = tool.to_tool_arg("node").unwrap();
+        let options = arg.tvr.unwrap().options();
+        assert_eq!(
+            options.install_env.get("FOO"),
+            Some(&EnvValue::String("{{ literal }}".to_string()))
+        );
+        assert_eq!(
+            options.install_env.get("BAR"),
+            Some(&EnvValue::String("{{ literal }}".to_string()))
+        );
+    }
+
+    /// A project task's templates render untrusted even inside the trusted scope of the
+    /// operator's work, such as an operator task or tool that renders it, and an operator task's
+    /// keep their trust.
+    #[tokio::test]
+    async fn test_project_task_templates_are_untrusted_inside_trusted_work() {
+        use super::in_task_template_scope;
+        use crate::tera::{in_trusted_templates, with_trusted_templates};
+
+        let (project, operators) = with_trusted_templates(async {
+            (
+                in_task_template_scope(false, async { in_trusted_templates() }).await,
+                in_task_template_scope(true, async { in_trusted_templates() }).await,
+            )
+        })
+        .await;
+        assert!(!project);
+        assert!(operators);
+        assert!(in_task_template_scope(true, async { in_trusted_templates() }).await);
+        assert!(!in_task_template_scope(false, async { in_trusted_templates() }).await);
+    }
+
+    /// Every typed core option is read as the task render leaves it, so a substituted value
+    /// such as a shim name ending in `{` arrives as it is, not escaped for a backend render.
+    #[test]
+    fn test_task_tool_typed_core_options_get_the_substituted_value() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::tera::TeraEngine;
+
+        let opts = IndexMap::from([
+            (
+                "lazy_bins".to_string(),
+                toml::Value::String("{{ name }}".to_string()),
+            ),
+            (
+                "depends".to_string(),
+                toml::Value::Array(vec![toml::Value::String("{{ dep }}".to_string())]),
+            ),
+            (
+                "url".to_string(),
+                toml::Value::String("https://e/{{ name }}".to_string()),
+            ),
+        ]);
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.0.0".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("name", "helper{");
+        context.insert("dep", "x{{ y }}");
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let options = tool.to_tool_arg("node").unwrap().tvr.unwrap().options();
+        assert_eq!(options.lazy_bins, vec!["helper{".to_string()]);
+        assert_eq!(options.depends, Some(vec!["x{{ y }}".to_string()]));
+        // an option a backend renders again keeps the escape that its render undoes
+        assert_eq!(options.get("url"), Some(r#"https://e/helper{{ "{" }}"#));
+    }
+
+    /// A task has no `version` at render time, so a raw block is how an option defers an
+    /// expression on `version` to the backend. Its body stays code for the backend's render,
+    /// next to substituted values that stay data.
+    #[test]
+    fn test_task_tool_raw_block_stays_code_for_the_backend_render() {
+        use indexmap::IndexMap;
+
+        use super::{TaskToolValue, TaskToolValueExt, TaskToolValueMap};
+        use crate::tera::{TeraEngine, render_str};
+
+        let mut opts = IndexMap::new();
+        opts.insert(
+            "url".to_string(),
+            toml::Value::String(
+                "https://e/{{ branch }}/t-{% raw %}{{ version | replace(from='.', to='_') }}{% endraw %}.tgz"
+                    .to_string(),
+            ),
+        );
+        let mut tool = TaskToolValue::Map(TaskToolValueMap {
+            version: "1.2.3".to_string(),
+            opts,
+        });
+        let mut context = tera::Context::new();
+        context.insert("branch", "{{ version }}");
+        let mut tera = TeraEngine::V2(Box::default());
+        tool.render_templates(&mut tera, &context).unwrap();
+        let TaskToolValue::Map(map) = &tool else {
+            panic!("tool is a map");
+        };
+        let mut backend_context = tera::Context::new();
+        backend_context.insert("version", "1.2.3");
+        assert_eq!(
+            render_str(
+                &mut tera,
+                map.opts["url"].as_str().unwrap(),
+                &backend_context
+            )
+            .unwrap(),
+            "https://e/{{ version }}/t-1_2_3.tgz"
         );
     }
 

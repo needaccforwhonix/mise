@@ -26,6 +26,11 @@ pub trait ConfigFileView: Debug + Send + Sync {
     fn project_root(&self) -> Option<PathBuf>;
     fn config_root(&self) -> PathBuf;
     fn bootstrap_config(&self) -> Option<BootstrapTomlConfig>;
+    /// Fails when this file's `[bootstrap]` cannot be read whole, such as a
+    /// `[bootstrap.repeat]` block that does not render; [`Self::bootstrap_config`] only warns.
+    fn check_bootstrap_config(&self) -> Result<()> {
+        Ok(())
+    }
     fn dotfiles_config(&self) -> Option<DotfilesTomlConfig>;
     fn dotfile_groups_config(&self) -> Option<DotfileGroupsTomlConfig>;
     fn history_config(&self) -> Option<HistoryTomlConfig>;
@@ -212,8 +217,9 @@ pub fn render_config_str(
     context: &tera::Context,
     config_path: &Path,
 ) -> tera::TeraResult<String> {
+    let _source = mise_util::tera::template_source(config_path);
     if safe_mode_ignores_bootstrap(config_path) {
-        mise_util::tera::render_str(tera, input, context)
+        mise_util::tera::render_untrusted_str(tera, input, context)
     } else {
         mise_util::tera::render_str_with_env(tera, input, context)
     }

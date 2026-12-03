@@ -7,7 +7,7 @@
 
 pub mod completions;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,8 +24,9 @@ use crate::cmd::CmdLineRunner;
 use crate::config::{Config, Settings};
 use crate::file;
 use crate::github;
-use crate::http::{HTTP, HTTP_FETCH};
-use crate::toolset::{ConfigScope, ToolSource, ToolVersion, Toolset, ToolsetBuilder};
+use crate::http::{DownloadOptions, HTTP, HTTP_FETCH};
+use crate::skills::{DeclaredSkills, MissingSkill, SYNC_STATE, Skill};
+use crate::toolset::{ToolVersion, Toolset};
 use crate::ui::progress_report::SingleReport;
 
 /// Resources fetched from outside the artifact live here in the install.
@@ -272,8 +273,12 @@ pub(crate) async fn download_file(
     pr: Option<&dyn SingleReport>,
     max_bytes: Option<u64>,
 ) -> Result<()> {
+    let options = DownloadOptions {
+        max_bytes,
+        max_retries: github::release_asset_from_url(url).map(|_| github::BROWSER_ASSET_MAX_RETRIES),
+    };
     let reason = match HTTP
-        .download_file_linked_limited(url, dest, &headers_for(url)?, pin, pr, max_bytes)
+        .download_file_linked_with_options(url, dest, &headers_for(url)?, pin, pr, options)
         .await
     {
         Ok(_) if !downloaded_sign_in_page(url, dest) => return Ok(()),
@@ -283,20 +288,33 @@ pub(crate) async fn download_file(
     let Some(api_url) = retry_url(url, &reason).await else {
         return Err(reason.into_error(url));
     };
-    HTTP.download_file_linked_limited(&api_url, dest, &headers_for(&api_url)?, pin, pr, max_bytes)
-        .await
-        .map(|_| ())
+    HTTP.download_file_linked_with_options(
+        &api_url,
+        dest,
+        &headers_for(&api_url)?,
+        pin,
+        pr,
+        DownloadOptions {
+            max_retries: None,
+            ..options
+        },
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Fetch a document a packslip names — a manifest or a signed release list —
-/// with the same fallback [`download_file`] uses.
+/// with the same fallback [`download_file`] uses. It fails once more than
+/// [`MAX_MANIFEST_BYTES`] has arrived.
 pub(crate) async fn fetch_text(url: &str) -> Result<String> {
-    let reason = match HTTP_FETCH
+    let mut request = HTTP_FETCH
         .get_text_request(url)
         .headers(&headers_for(url)?)
-        .send()
-        .await
-    {
+        .max_bytes(MAX_MANIFEST_BYTES as usize);
+    if github::release_asset_from_url(url).is_some() {
+        request = request.max_retries(github::BROWSER_ASSET_MAX_RETRIES);
+    }
+    let reason = match request.send().await {
         Ok(text) if !is_sign_in_page(url, text.as_bytes()) => return Ok(text),
         Ok(_) => Unreachable::SignIn,
         Err(err) => Unreachable::Failed(err),
@@ -307,6 +325,7 @@ pub(crate) async fn fetch_text(url: &str) -> Result<String> {
     HTTP_FETCH
         .get_text_request(&api_url)
         .headers(&headers_for(&api_url)?)
+        .max_bytes(MAX_MANIFEST_BYTES as usize)
         .send()
         .await
 }
@@ -690,7 +709,9 @@ fn into_place(staging: &Path, dir: &Path, built: Result<()>) -> Result<()> {
 ///
 /// The listings decide how deep the tree goes, so it is walked from a list
 /// of directories still to fetch rather than by recursion, whose nested
-/// futures would all be polled on one stack.
+/// futures would all be polled on one stack. They do not decide how long
+/// the walk runs: it fails once they name more than
+/// [`MAX_REPO_DIR_ENTRIES`] entries.
 async fn fetch_repo_dir(
     repo: &str,
     commit: &str,
@@ -699,14 +720,23 @@ async fn fetch_repo_dir(
     pr: &dyn SingleReport,
 ) -> Result<()> {
     let mut dirs = vec![(rel.to_string(), dest.to_path_buf())];
+    let mut listed = 0;
     while let Some((rel, dest)) = dirs.pop() {
-        fetch_repo_dir_entries(repo, commit, &rel, &dest, pr, &mut dirs).await?;
+        fetch_repo_dir_entries(repo, commit, &rel, &dest, pr, &mut dirs, &mut listed).await?;
     }
     Ok(())
 }
 
+/// Most entries, files and directories together, the listings of one
+/// [`fetch_repo_dir`] may name. The commit pins the files, not the listings:
+/// a directory one of them invents is never looked up anywhere else, so
+/// without a limit mise-versions could keep the walk going for as long as it
+/// keeps answering. A genuine skill is a handful of files.
+const MAX_REPO_DIR_ENTRIES: usize = 1024;
+
 /// One directory of [`fetch_repo_dir`]: its files are downloaded into
-/// `dest`, and its subdirectories added to `dirs`.
+/// `dest`, and its subdirectories added to `dirs`. `listed` counts the
+/// entries of every directory listed so far.
 async fn fetch_repo_dir_entries(
     repo: &str,
     commit: &str,
@@ -714,8 +744,13 @@ async fn fetch_repo_dir_entries(
     dest: &Path,
     pr: &dyn SingleReport,
     dirs: &mut Vec<(String, PathBuf)>,
+    listed: &mut usize,
 ) -> Result<()> {
     let listing = github::list_repo_dir(repo, commit, rel).await?;
+    *listed += listing.entries.len();
+    if *listed > MAX_REPO_DIR_ENTRIES {
+        bail!("the listings of {repo} name more than {MAX_REPO_DIR_ENTRIES} files and directories");
+    }
     file::create_dir_all(dest)?;
     for entry in listing.entries {
         let name = entry.name;
@@ -776,89 +811,6 @@ fn repo_entry_action(name: &str, kind: &str) -> RepoEntryAction {
         "file" => RepoEntryAction::Download,
         _ => RepoEntryAction::Skip,
     }
-}
-
-/// A skill one of the active tools declares: a directory holding
-/// `SKILL.md`, for the exact version that is active here.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct Skill {
-    pub name: String,
-    pub tool: String,
-    pub version: String,
-    pub path: PathBuf,
-}
-
-/// A skill a packslip declares that the install does not hold. Without
-/// this, a skill that never arrived is indistinguishable from a tool that
-/// declares none, and both look like an empty `mise skills ls`.
-#[derive(Debug, PartialEq, Eq)]
-pub struct MissingSkill {
-    pub name: String,
-    pub tool: String,
-    pub version: String,
-    /// Why it is not there.
-    pub why: String,
-}
-
-impl std::fmt::Display for MissingSkill {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}@{} declares a skill {} that is not installed: {}",
-            self.tool, self.version, self.name, self.why
-        )
-    }
-}
-
-/// What a packslip declares: the skills the install holds, and the ones it
-/// declares that are not there.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct DeclaredSkills {
-    pub found: Vec<Skill>,
-    pub missing: Vec<MissingSkill>,
-}
-
-/// Where `sync_skills` records which links in a directory it made, so
-/// only those are ever replaced or pruned. A link's target alone would not
-/// tell a link mise made from one a person pointed into mise's installs.
-pub(crate) const SYNC_STATE: &str = ".mise-skills.json";
-
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
-struct SyncState {
-    /// Each link mise made, by name, with the target it was made with. A
-    /// link at that name pointing anywhere else is somebody else's, even
-    /// if it points into mise's installs.
-    #[serde(default)]
-    links: BTreeMap<String, String>,
-}
-
-/// A missing state file means nothing was linked yet. A malformed one is
-/// an error, not an empty set: forgetting which links are mise's would
-/// leave them as foreign, unreplaced and unpruned, for good.
-fn read_sync_state(dir: &Path) -> Result<SyncState> {
-    let path = dir.join(SYNC_STATE);
-    if !path.is_file() {
-        return Ok(SyncState::default());
-    }
-    let text = file::read_to_string(&path)?;
-    serde_json::from_str(&text).wrap_err_with(|| {
-        format!(
-            "{} is not valid; it records which links in {} mise made. Fix or remove it, then run sync again",
-            path.display(),
-            dir.display()
-        )
-    })
-}
-
-fn write_sync_state(dir: &Path, state: &SyncState) -> Result<()> {
-    let path = dir.join(SYNC_STATE);
-    if state.links.is_empty() {
-        if path.exists() {
-            file::remove_file(&path)?;
-        }
-        return Ok(());
-    }
-    file::write_atomic(&path, serde_json::to_string_pretty(state)?)
 }
 
 /// Why a skill a packslip declares is not in the install, for a person who
@@ -1087,42 +1039,7 @@ pub(crate) fn skills_of(
     }
 }
 
-/// The skills of every tool active in the current directory.
-pub async fn active_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts, |_| true)
-}
-
-/// The skills of the active tools, leaving out the tools only the global
-/// config asks for. Those belong in the home directory, so a project's skills
-/// directory does not list them a second time. A tool a project file also
-/// lists keeps whatever version is active, and so does one `MISE_*_VERSION`
-/// selects.
-pub async fn project_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let local = ToolsetBuilder::new()
-        .with_scope(ConfigScope::LocalOnly)
-        .without_runtime_env()
-        .build_unresolved(config)?;
-    let ts = config.get_toolset().await?;
-    skills_of_toolset(config, ts, |tv| {
-        matches!(tv.request.source(), ToolSource::Environment(..))
-            || local.versions.keys().any(|ba| ba.short == tv.ba().short)
-    })
-}
-
-/// The skills of the tools the global and system config select, wherever
-/// the command runs and whatever a project or `MISE_*_VERSION` asks for. It
-/// is what belongs in the home directory's skills.
-pub async fn global_skills(config: &Arc<Config>) -> Result<DeclaredSkills> {
-    let ts = ToolsetBuilder::new()
-        .with_scope(ConfigScope::GlobalOnly)
-        .without_runtime_env()
-        .build(config)
-        .await?;
-    skills_of_toolset(config, &ts, |_| true)
-}
-
-fn skills_of_toolset(
+pub(crate) fn skills_of_toolset(
     config: &Arc<Config>,
     ts: &Toolset,
     keep: impl Fn(&ToolVersion) -> bool,
@@ -1157,393 +1074,6 @@ fn skills_of_toolset(
         skills.missing.extend(declared.missing);
     }
     Ok(skills)
-}
-
-/// Where skills are linked under `root`, a project root or the home
-/// directory, and the symlink to create beside them once there is something
-/// to link.
-pub struct SkillsTarget {
-    pub dir: PathBuf,
-    /// The `.claude/skills` beside a default `.agents/skills`: where mise
-    /// makes its link, and whether it may make one now.
-    alias: Option<PathBuf>,
-    create_alias: bool,
-}
-
-impl SkillsTarget {
-    /// An explicit directory, with nothing to link beside it.
-    pub fn at(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            alias: None,
-            create_alias: false,
-        }
-    }
-
-    /// Make `.claude/skills` a symlink to the directory, for a target mise
-    /// chose because neither default existed. A path that is already there,
-    /// even a dangling link, is somebody's and is left alone.
-    pub fn link_alias(&self) -> Result<()> {
-        let Some(alias) = &self.alias else {
-            return Ok(());
-        };
-        let Some(parent) = alias.parent() else {
-            return Ok(());
-        };
-        // A `.claude` that is itself a link may be shared with other
-        // projects: nothing here is ours to make, change or un-hide in it.
-        if file::is_symlink_or_junction(parent) {
-            if self.create_alias && self.dir.is_dir() {
-                warn!(
-                    "{} is a link, so mise did not make {}; link it to {} to have Claude Code read these skills",
-                    file::display_path(parent),
-                    file::display_path(alias),
-                    file::display_path(&self.dir)
-                );
-            }
-            return Ok(());
-        }
-        if alias.symlink_metadata().is_ok() {
-            // Somebody replaced the link with a real directory of their own
-            // (or it never was ours): stop hiding it from git.
-            if !file::is_symlink_or_junction(alias) {
-                crate::packslip_exclude::exclude_links(parent, [], SYNC_STATE)?;
-            }
-            return Ok(());
-        }
-        if !self.create_alias || !self.dir.is_dir() {
-            return Ok(());
-        }
-        file::create_dir_all(parent)?;
-        // Relative, so a project that moves keeps its link. A Windows
-        // junction needs the absolute path.
-        let target = if cfg!(windows) {
-            self.dir.clone()
-        } else {
-            PathBuf::from("../.agents/skills")
-        };
-        file::make_symlink(&target, alias)?;
-        crate::packslip_exclude::exclude_links(parent, ["skills"], SYNC_STATE)
-    }
-}
-
-/// The directory under `root` to link skills into: the `skills.dir`
-/// setting, or that setting itself when it is absolute. Unset, an existing
-/// `.agents/skills` wins, then an existing `.claude/skills`; with neither,
-/// `.agents/skills` is used and `.claude/skills` is linked to it.
-pub fn skills_target(root: &Path) -> SkillsTarget {
-    if let Some(dir) = &Settings::get().skills.dir {
-        return SkillsTarget::at(root.join(dir));
-    }
-    let agents = root.join(".agents/skills");
-    let claude = root.join(".claude/skills");
-    if agents.is_dir() {
-        return SkillsTarget {
-            dir: agents,
-            alias: Some(claude),
-            create_alias: false,
-        };
-    }
-    if claude.is_dir() {
-        return SkillsTarget::at(claude);
-    }
-    SkillsTarget {
-        dir: agents,
-        alias: Some(claude),
-        create_alias: true,
-    }
-}
-
-/// With `skills.auto_sync` on, link the active tools' skills into the
-/// project after an install or a version change, and the global tools' skills
-/// into the home directory. Nothing fails an install here: a problem is
-/// reported and the tools stay installed. Outside a project root only the
-/// global links are kept up to date.
-pub async fn auto_sync_skills(config: &Arc<Config>) {
-    // Installing or upgrading a global tool moves its skills too. Where the
-    // project and the home directory share one skills directory (a project
-    // rooted at home, or an absolute `skills.dir`), one pass writes there with
-    // the tools of both, and a second would undo or prune it.
-    let shared = project_shares_home_dir(config);
-    if let Some(root) = &config.project_root {
-        let scope = if shared {
-            SkillsScope::Active
-        } else {
-            SkillsScope::Project
-        };
-        auto_sync_skills_into(config, root, scope).await;
-    }
-    if !shared {
-        auto_sync_global_skills(config).await;
-    }
-}
-
-/// Which tools a sync links the skills of.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SkillsScope {
-    /// Every tool active in the directory, global ones included.
-    Active,
-    /// Only the tools a project config file selects.
-    Project,
-    /// Only the tools the global config selects.
-    Global,
-}
-
-/// [`auto_sync_skills`] for a global change such as `mise use -g`: the links
-/// go under the home directory, as `mise skills sync --global` writes them.
-pub async fn auto_sync_global_skills(config: &Arc<Config>) {
-    // A project whose directory is the home one has links for its own tools
-    // there too, which a global-only pass would replace or prune.
-    let scope = if project_shares_home_dir(config) {
-        SkillsScope::Active
-    } else {
-        SkillsScope::Global
-    };
-    auto_sync_skills_into(config, &crate::dirs::HOME, scope).await;
-}
-
-fn project_shares_home_dir(config: &Config) -> bool {
-    config.project_root.as_ref().is_some_and(|root| {
-        same_dir(
-            &skills_target(root).dir,
-            &skills_target(&crate::dirs::HOME).dir,
-        )
-    })
-}
-
-/// Whether two skills directories are the same one, through symlinks such as
-/// a home directory reached by its physical path.
-pub fn same_dir(a: &Path, b: &Path) -> bool {
-    a == b
-        || match (a.canonicalize(), b.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-}
-
-async fn auto_sync_skills_into(config: &Arc<Config>, root: &Path, scope: SkillsScope) {
-    let settings = Settings::get();
-    if !settings.skills.auto_sync {
-        if scope != SkillsScope::Global {
-            hint_skills(config, scope).await;
-        }
-        return;
-    }
-    let target = skills_target(root);
-    let dir = target.dir.clone();
-    let result = async {
-        let skills = match scope {
-            SkillsScope::Global => global_skills(config).await?,
-            SkillsScope::Project => project_skills(config).await?,
-            SkillsScope::Active => active_skills(config).await?,
-        };
-        // Reported, not warned: this runs after every install, and a skill
-        // that is missing on purpose must not nag on each one. `mise skills
-        // ls` is where someone asks the question, and it warns.
-        for missing in &skills.missing {
-            debug!("{missing}");
-        }
-        if skills.found.is_empty() && !settings.skills.prune {
-            return Ok(SyncReport::default());
-        }
-        sync_skills(
-            &dir,
-            &skills.found,
-            &[*crate::dirs::INSTALLS, *crate::dirs::INSTALL_STORE],
-            settings.skills.prune,
-        )
-    }
-    .await;
-    match result {
-        Ok(report) => {
-            if let Err(err) = target.link_alias() {
-                warn!("could not link .claude/skills: {err}");
-            }
-            for name in &report.linked {
-                info!("linked skill {name} into {}", file::display_path(&dir));
-            }
-            for name in &report.pruned {
-                info!(
-                    "removed skill link {name} from {}",
-                    file::display_path(&dir)
-                );
-            }
-            for (name, why) in &report.skipped {
-                warn!("skipped skill {name}: {why}");
-            }
-        }
-        Err(err) => warn!(
-            "could not sync skills into {}: {err}",
-            file::display_path(&dir)
-        ),
-    }
-}
-
-/// A tool may ship an agent skill that nothing links anywhere until
-/// `mise skills sync` runs, and with `skills.auto_sync` off nothing ever
-/// says so. Mention it once, and only when there is a skill to link.
-async fn hint_skills(config: &Arc<Config>, scope: SkillsScope) {
-    if !crate::hint::hint_would_display("skills") {
-        return;
-    }
-    let skills = match scope {
-        SkillsScope::Active => active_skills(config).await,
-        _ => project_skills(config).await,
-    };
-    let Ok(skills) = skills else {
-        return;
-    };
-    if skills.found.is_empty() {
-        return;
-    }
-    hint!(
-        "skills",
-        "the active tools ship agent skills; link them into this project with",
-        "mise skills sync"
-    );
-}
-
-/// What [`sync_skills`] did.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct SyncReport {
-    pub linked: Vec<String>,
-    pub unchanged: Vec<String>,
-    pub pruned: Vec<String>,
-    /// Skills not linked, with why.
-    pub skipped: Vec<(String, String)>,
-}
-
-/// Link each skill into `dir` under its name. Only links mise made, which
-/// it records in [`SYNC_STATE`] beside them and which point into one of
-/// `installs` (the installs directory and the install store), are ever
-/// replaced or, with `prune`, removed; anything else at a skill's name is
-/// left alone.
-pub fn sync_skills(
-    dir: &Path,
-    skills: &[Skill],
-    installs: &[&Path],
-    prune: bool,
-) -> Result<SyncReport> {
-    let mut report = SyncReport::default();
-    let before = read_sync_state(dir)?.links;
-    let mut wanted: BTreeMap<&str, &Skill> = BTreeMap::new();
-    for skill in skills {
-        match wanted.get(skill.name.as_str()) {
-            Some(first) => report.skipped.push((
-                skill.name.clone(),
-                format!(
-                    "{} also provides a skill called {}; keeping that one",
-                    first.tool, skill.name
-                ),
-            )),
-            None => {
-                wanted.insert(&skill.name, skill);
-            }
-        }
-    }
-    // Mise's own link: recorded under this name, still a link, still
-    // pointing exactly where mise pointed it, and that is inside installs.
-    // Where a link points, as recorded. Windows reports a junction's target
-    // with a verbatim prefix, so both sides are simplified; a target that
-    // still exists is also matched by identity.
-    let points_at = |link: &Path, target: &str| {
-        std::fs::read_link(link).is_ok_and(|t| {
-            dunce::simplified(&t) == dunce::simplified(Path::new(target))
-                || same_file::is_same_file(link, target).unwrap_or(false)
-        })
-    };
-    let ours = |name: &str, link: &Path| {
-        before.get(name).is_some_and(|target| {
-            file::is_symlink_or_junction(link)
-                && points_at(link, target)
-                && installs
-                    .iter()
-                    .any(|dir| file::is_symlink_target_within(link, dir).unwrap_or(false))
-        })
-    };
-    // The record is written before a link is made and after one is
-    // removed, so a sync cut short never leaves a link mise made that it
-    // would not recognise as its own next time.
-    let mut current = before.clone();
-    let persist = |links: &BTreeMap<String, String>| {
-        write_sync_state(
-            dir,
-            &SyncState {
-                links: links.clone(),
-            },
-        )
-    };
-    if !wanted.is_empty() {
-        file::create_dir_all(dir)?;
-    }
-    for (name, skill) in &wanted {
-        let link = dir.join(name);
-        // Already right, and mise's: a link a person made to the same place
-        // is still theirs and is not adopted.
-        if ours(name, &link) && file::is_symlink_to(&link, &skill.path) {
-            report.unchanged.push(name.to_string());
-            continue;
-        }
-        if link.exists() || file::is_symlink_or_junction(&link) {
-            if !ours(name, &link) {
-                report.skipped.push((
-                    name.to_string(),
-                    format!("{} exists and is not a link mise made", link.display()),
-                ));
-                continue;
-            }
-            file::remove_all(&link)?;
-        }
-        current.insert(name.to_string(), skill.path.display().to_string());
-        persist(&current)?;
-        file::make_symlink(&skill.path, &link)?;
-        report.linked.push(name.to_string());
-    }
-    let mut made: BTreeMap<String, String> = report
-        .linked
-        .iter()
-        .chain(&report.unchanged)
-        .filter_map(|name| {
-            wanted
-                .get(name.as_str())
-                .map(|skill| (name.clone(), skill.path.display().to_string()))
-        })
-        .collect();
-    if prune && dir.is_dir() {
-        for entry in file::ls(dir)? {
-            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !wanted.contains_key(name) && ours(name, &entry) {
-                file::remove_all(&entry)?;
-                current.remove(name);
-                persist(&current)?;
-                report.pruned.push(name.to_string());
-            }
-        }
-    } else {
-        // Without pruning, links made earlier stay mise's as long as they
-        // still are what mise made.
-        made.extend(
-            before
-                .iter()
-                .filter(|(name, target)| {
-                    let link = dir.join(name);
-                    file::is_symlink_or_junction(&link) && points_at(&link, target)
-                })
-                .map(|(name, target)| (name.clone(), target.clone())),
-        );
-    }
-    if made != current {
-        persist(&made)?;
-    }
-    if dir.is_dir()
-        && let Err(err) =
-            crate::packslip_exclude::exclude_links(dir, made.keys().map(String::as_str), SYNC_STATE)
-    {
-        warn!("could not keep the skill links out of git: {err:#}");
-    }
-    Ok(report)
 }
 
 /// Where a completion for one shell can come from, most verifiable first.
@@ -1667,35 +1197,88 @@ pub(crate) fn completion_sources(
     // Select per identity before considering source order. A completion
     // for one executable must never hide or complete another executable.
     let selected = selected_resources(statement, artifact);
-    completion_sources_among(&selected, statement, install_path, shell, artifact, tool)
+    let by_bin = resources_by_bin(statement, &selected);
+    let described = completion_bin(statement, tool).and_then(|bin| by_bin.get(bin));
+    completion_sources_among(
+        described.map_or(&[], Vec::as_slice),
+        install_path,
+        shell,
+        artifact,
+    )
 }
 
-/// [`completion_sources`] given the statement's [`selected_resources`].
-/// What is selected does not depend on the executable asked about, so a
+/// The statement's [`selected_resources`] under the executable each
+/// describes: the one an entry names or, where it names none, the release's
+/// only one. An entry that describes no executable is left out. Neither the
+/// selection nor the grouping depends on the executable asked about, and the
+/// vendor decides how long the lists of executables and resources are, so a
 /// caller asking about every executable of a release, as the prompt hook
-/// does, selects once rather than once for each.
-pub(crate) fn completion_sources_among(
-    selected: &[&Resource],
-    statement: &Statement,
+/// does, reads them here once rather than once for each.
+pub(crate) fn resources_by_bin<'a>(
+    statement: &'a Statement,
+    selected: &[&'a Resource],
+) -> BTreeMap<&'a str, Vec<&'a Resource>> {
+    let sole_bin = statement.sole_bin();
+    let mut by_bin: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for r in selected {
+        if let Some(bin) = r.bin.as_deref().or(sole_bin) {
+            by_bin.entry(bin).or_default().push(*r);
+        }
+    }
+    by_bin
+}
+
+/// The executables of a release that have a completion for `shell`: the names
+/// `artifact` puts on PATH, or every artifact's when none is selected. What is
+/// selected, and which executable each entry describes, does not depend on
+/// the executable, so both are worked out once for the release, and each name
+/// is asked about once however many entries put it on PATH. The prompt hook
+/// asks this for every installed release on every directory change.
+pub(crate) fn completed_commands<'a>(
+    statement: &'a Statement,
     install_path: &Path,
     shell: &str,
     artifact: Option<&Artifact>,
-    tool: Option<&str>,
+) -> BTreeSet<&'a str> {
+    let selected = selected_resources(statement, artifact);
+    let by_bin = resources_by_bin(statement, &selected);
+    statement
+        .predicate
+        .artifacts
+        .iter()
+        .filter(|candidate| artifact.is_none_or(|selected| candidate.name == selected.name))
+        .flat_map(|a| &a.bin)
+        .map(|bin| bin.name.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        // The name is one of the statement's own, so the entries that
+        // describe it are the ones listed under it.
+        .filter(|name| {
+            by_bin.get(name).is_some_and(|described| {
+                !completion_sources_among(described, install_path, shell, artifact).is_empty()
+            })
+        })
+        .collect()
+}
+
+/// [`completion_sources`] given the resources that describe the executable
+/// asked about, as [`resources_by_bin`] lists them.
+pub(crate) fn completion_sources_among(
+    described: &[&Resource],
+    install_path: &Path,
+    shell: &str,
+    artifact: Option<&Artifact>,
 ) -> Vec<CompletionSource> {
-    let bin = completion_bin(statement, tool);
-    let describes =
-        |r: &&Resource| r.bin.as_deref().or_else(|| statement.sole_bin()) == bin && bin.is_some();
     let completion_entries = applicable(
-        selected.iter().copied().filter(describes).filter(|r| {
+        described.iter().copied().filter(|r| {
             r.kind == "completion"
                 && (r.shell.as_deref() == Some(shell) || r.shells.iter().any(|s| s == shell))
         }),
         artifact,
     );
-    let mut spec_entries: Vec<_> = selected
+    let mut spec_entries: Vec<_> = described
         .iter()
         .copied()
-        .filter(describes)
         .filter(|r| r.kind == "cli-spec")
         .collect();
     // The specification ranks the static sources of a spec as it ranks a
@@ -2224,6 +1807,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_fetch_text_refuses_a_document_larger_than_a_manifest() {
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("GET", "/packslip.sigstore.json")
+            .with_status(200)
+            .with_body(" ".repeat(MAX_MANIFEST_BYTES as usize + 1))
+            .create_async()
+            .await;
+        let url = format!("{}/packslip.sigstore.json", server.url());
+        let err = fetch_text(&url).await.unwrap_err();
+        assert!(
+            err.to_string().contains("is larger than 4.0 MiB"),
+            "{err:#}"
+        );
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn test_fetch_text_surfaces_the_failure_of_a_url_with_no_github_fallback() {
         // Nothing but a github.com release download has an API asset endpoint to
         // retry at, so the original error is what the caller sees.
@@ -2289,6 +1891,46 @@ mod tests {
         assert_eq!(file::read_to_string(notes).unwrap(), "notes");
     }
 
+    #[tokio::test]
+    async fn test_fetch_repo_dir_stops_when_the_listings_never_end() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://api.github.com".to_string() => server.url(),
+        });
+        Settings::reset(Some(settings));
+        // Every directory holds more directories and never a file, which is
+        // the one thing the commit could contradict.
+        const WIDTH: usize = 32;
+        let body = (0..WIDTH)
+            .map(|i| format!(r#"{{"name":"d{i}","type":"dir"}}"#))
+            .join(",");
+        let listings = server
+            .mock(
+                "GET",
+                mockito::Matcher::Regex("^/repos/o/r/contents/skill".into()),
+            )
+            .with_body(format!("[{body}]"))
+            .expect(MAX_REPO_DIR_ENTRIES / WIDTH + 1)
+            .create_async()
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pr = crate::ui::progress_report::QuietReport::new();
+        let err = fetch_repo_dir("o/r", "c", "skill", &dir.path().join("skill"), &pr)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("files and directories"),
+            "expected the entry limit, got {err:#}"
+        );
+        listings.assert_async().await;
+    }
+
     #[test]
     fn test_sign_in_page_is_recognized_only_at_a_github_release_url() {
         const RELEASE: &str = "https://github.com/o/r/releases/download/v1/t.tar.gz";
@@ -2326,6 +1968,86 @@ mod tests {
         download_file(&url, &dest, None, None, None).await.unwrap();
         assert_eq!(file::read_to_string(&dest).unwrap(), "payload");
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_release_downloads_fall_back_after_one_browser_retry() {
+        use crate::config::SettingsExt;
+        use crate::config::settings::SettingsPartial;
+        use confique::Layer;
+
+        let _config = crate::config::Config::get().await.unwrap();
+        let mut server = mockito::Server::new_async().await;
+        let _settings = crate::test::SettingsGuard::lock();
+        let mut settings = SettingsPartial::empty();
+        settings.http_retries = Some(4);
+        settings.url_replacements = Some(indexmap::indexmap! {
+            "https://github.com".to_string() => format!("{}/browser", server.url()),
+            "https://api.github.com".to_string() => format!("{}/api", server.url()),
+        });
+        Settings::reset(Some(settings));
+
+        let repo = format!(
+            "test/packslip-download-fallback-{}",
+            server.socket_address().port()
+        );
+        let files = ["tool.tar.gz", "tool.bash", "packslip.sigstore.json"];
+        let browser = |name: &str| format!("https://github.com/{repo}/releases/download/v1/{name}");
+        let api = |id| format!("https://api.github.com/repos/{repo}/releases/assets/{id}");
+        let metadata = serde_json::json!({
+            "tag_name": "v1",
+            "draft": false,
+            "prerelease": false,
+            "created_at": "2026-11-01T00:00:00Z",
+            "assets": files.iter().enumerate().map(|(id, name)| serde_json::json!({
+                "name": name,
+                "browser_download_url": browser(name),
+                "url": api(id),
+            })).collect::<Vec<_>>(),
+        });
+        let release = server
+            .mock(
+                "GET",
+                format!("/api/repos/{repo}/releases/tags/v1").as_str(),
+            )
+            .with_body(metadata.to_string())
+            .expect(1)
+            .create_async()
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        for (id, name) in files.into_iter().enumerate() {
+            let browser_download = server
+                .mock(
+                    "GET",
+                    format!("/browser/{repo}/releases/download/v1/{name}").as_str(),
+                )
+                .with_status(504)
+                .expect(2)
+                .create_async()
+                .await;
+            let api_download = server
+                .mock(
+                    "GET",
+                    format!("/api/repos/{repo}/releases/assets/{id}").as_str(),
+                )
+                .match_header("accept", "application/octet-stream")
+                .with_body(name)
+                .create_async()
+                .await;
+            let url = browser(name);
+            let content = if name == "packslip.sigstore.json" {
+                fetch_text(&url).await.unwrap()
+            } else {
+                let dest = dir.path().join(name);
+                download_file(&url, &dest, None, None, None).await.unwrap();
+                file::read_to_string(&dest).unwrap()
+            };
+            assert_eq!(content, name);
+            browser_download.assert_async().await;
+            api_download.assert_async().await;
+        }
+        release.assert_async().await;
     }
 
     fn statement_with(resources: &str) -> Statement {
@@ -2452,6 +2174,89 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(5),
             "selecting {} resources took {:?}",
             entries.len(),
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn an_entry_without_bin_is_not_matched_by_walking_the_executables_again() {
+        // Which executable an entry with no `bin` describes is the same for
+        // every entry, so an answer about one executable reads the list of
+        // executables a fixed number of times, not once per such entry.
+        // Walking the executables for each of these entries costs one answer
+        // ICONS * BINS steps, seconds in a debug build; reading them once
+        // costs milliseconds.
+        const ICONS: usize = 10_000;
+        const BINS: usize = 5_000;
+        let mut entries: Vec<String> = (0..ICONS)
+            .map(|i| format!(r#"{{"kind":"icon","archive":"icons/{i}.png"}}"#))
+            .collect();
+        entries.push(
+            r#"{"kind":"completion","bin":"u","shells":["zsh"],"exec":["u","{shell}"]}"#.into(),
+        );
+        let mut s = statement_with(&format!("[{}]", entries.join(",")));
+        let bins = (0..BINS).map(|i| packslip::model::Bin::new(format!("bin/b{i}")));
+        s.predicate.artifacts[0].bin.extend(bins);
+        s.validate().unwrap();
+        let artifact = &s.predicate.artifacts[0];
+        let root = Path::new("/unused");
+        let started = std::time::Instant::now();
+        let answer = completion_sources(&s, root, "zsh", Some(artifact), Some("u"));
+        let elapsed = started.elapsed();
+        assert_eq!(answer.len(), 1, "{answer:?}");
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "asking about one of {} executables took {elapsed:?}",
+            artifact.bin.len(),
+        );
+    }
+
+    #[test]
+    fn resources_are_listed_under_the_executable_they_describe() {
+        // With several executables an entry without `bin` describes none.
+        let two = statement_with(
+            r#"[{"kind":"icon","archive":"i.png"},{"kind":"completion","bin":"t","shells":["zsh"],"exec":["t","{shell}"]}]"#,
+        );
+        let selected = selected_resources(&two, Some(&two.predicate.artifacts[0]));
+        let by_bin = resources_by_bin(&two, &selected);
+        assert_eq!(by_bin.keys().copied().collect::<Vec<_>>(), ["t"]);
+        assert_eq!(by_bin["t"].len(), 1);
+        assert_eq!(by_bin["t"][0].kind, "completion");
+
+        // With one, it describes that one.
+        let mut one = two.clone();
+        one.predicate.artifacts[0].bin.retain(|bin| bin.name == "t");
+        let selected = selected_resources(&one, Some(&one.predicate.artifacts[0]));
+        let by_bin = resources_by_bin(&one, &selected);
+        assert_eq!(by_bin.keys().copied().collect::<Vec<_>>(), ["t"]);
+        assert_eq!(by_bin["t"].len(), 2);
+    }
+
+    #[test]
+    fn asking_about_every_executable_reads_the_lists_once() {
+        // The vendor decides how many executables and resources a release
+        // lists, and the prompt hook asks about each executable on every
+        // directory change: no answer may cost a scan of either list.
+        const LISTED: usize = 20_000;
+        let mut entries: Vec<String> = (0..LISTED)
+            .map(|i| format!(r#"{{"kind":"icon","archive":"icons/{i}.png"}}"#))
+            .collect();
+        entries.push(
+            r#"{"kind":"completion","bin":"u","shells":["zsh"],"exec":["u","{shell}"]}"#.into(),
+        );
+        let mut s = statement_with(&format!("[{}]", entries.join(",")));
+        let bins = (0..LISTED).map(|i| packslip::model::Bin::new(format!("bin/b{i}")));
+        s.predicate.artifacts[0].bin.extend(bins);
+        s.validate().unwrap();
+        let artifact = &s.predicate.artifacts[0];
+        let root = Path::new("/unused");
+        let started = std::time::Instant::now();
+        let completed = completed_commands(&s, root, "zsh", Some(artifact));
+        assert_eq!(completed.into_iter().collect::<Vec<_>>(), ["u"]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "asking about {} executables took {:?}",
+            artifact.bin.len(),
             started.elapsed()
         );
     }
@@ -3222,174 +3027,6 @@ mod tests {
         clear_skills_incomplete(dir.path()).unwrap();
         assert!(!skills_incomplete_path(dir.path()).exists());
         assert!(skill.join("SKILL.md").is_file());
-    }
-
-    #[test]
-    fn sync_links_only_what_mise_made() {
-        let dir = tempfile::tempdir().unwrap();
-        let installs = dir.path().join("installs");
-        let v1 = installs.join("tool/1/skills/t");
-        let v2 = installs.join("tool/2/skills/t");
-        let other = installs.join("other/1/skills/o");
-        for p in [&v1, &v2, &other] {
-            std::fs::create_dir_all(p).unwrap();
-        }
-        let skill = |name: &str, tool: &str, version: &str, path: &Path| Skill {
-            name: name.into(),
-            tool: tool.into(),
-            version: version.into(),
-            path: path.to_path_buf(),
-        };
-        let target = dir.path().join("project/.claude/skills");
-
-        let report = sync_skills(
-            &target,
-            &[skill("t", "tool", "1", &v1)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["t"]);
-        assert!(file::is_symlink_to(&target.join("t"), &v1));
-
-        // Same again: nothing to do. A version switch: the link follows.
-        let report = sync_skills(
-            &target,
-            &[skill("t", "tool", "1", &v1)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.unchanged, ["t"]);
-        let report = sync_skills(
-            &target,
-            &[skill("t", "tool", "2", &v2)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["t"]);
-        assert!(file::is_symlink_to(&target.join("t"), &v2));
-
-        // A real directory, or a link mise did not make, is left alone.
-        std::fs::create_dir_all(target.join("mine")).unwrap();
-        let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        file::make_symlink(&elsewhere, &target.join("theirs")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[
-                skill("mine", "tool", "2", &v2),
-                skill("theirs", "tool", "2", &v2),
-                skill("o", "other", "1", &other),
-                skill("o", "tool", "2", &v2),
-            ],
-            &[installs.as_path()],
-            true,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["o"]);
-        assert_eq!(report.skipped.len(), 3, "{:?}", report.skipped);
-        assert!(target.join("mine").is_dir());
-        assert!(file::is_symlink_to(&target.join("theirs"), &elsewhere));
-        assert_eq!(
-            report.pruned,
-            ["t"],
-            "no longer active, and a link mise made"
-        );
-        assert!(!target.join("t").is_symlink());
-        let state: serde_json::Value =
-            serde_json::from_str(&file::read_to_string(target.join(SYNC_STATE)).unwrap()).unwrap();
-        assert_eq!(
-            state["links"],
-            serde_json::json!({ "o": other.display().to_string() })
-        );
-
-        // A person who removes mise's link and makes their own at the same
-        // name, even into the installs directory, keeps it: the target is
-        // not the one mise recorded.
-        file::remove_all(target.join("o")).unwrap();
-        file::make_symlink(&v1, &target.join("o")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
-            true,
-        )
-        .unwrap();
-        assert!(file::is_symlink_to(&target.join("o"), &v1), "left alone");
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        assert_eq!(report.pruned, Vec::<String>::new());
-        let state: serde_json::Value = serde_json::from_str(
-            &file::read_to_string(target.join(SYNC_STATE)).unwrap_or("{}".into()),
-        )
-        .unwrap();
-        assert!(
-            state["links"].get("o").is_none(),
-            "no longer mise's: {state}"
-        );
-        file::remove_all(target.join("o")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.linked, ["o"]);
-
-        // A link a person pointed into mise's installs is not mise's to touch,
-        // even though its target says otherwise.
-        file::make_symlink(&v1, &target.join("handmade")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[
-                skill("handmade", "tool", "2", &v2),
-                skill("o", "other", "1", &other),
-            ],
-            &[installs.as_path()],
-            true,
-        )
-        .unwrap();
-        assert!(
-            file::is_symlink_to(&target.join("handmade"), &v1),
-            "left alone"
-        );
-        assert_eq!(report.pruned, Vec::<String>::new());
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-
-        // Even a person's link that already points at the wanted skill is
-        // not adopted: it is skipped, not recorded as mise's.
-        file::make_symlink(&other, &target.join("same")).unwrap();
-        let report = sync_skills(
-            &target,
-            &[skill("same", "other", "1", &other)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap();
-        assert_eq!(report.unchanged, Vec::<String>::new());
-        assert_eq!(report.skipped.len(), 1, "{:?}", report.skipped);
-        let state: serde_json::Value =
-            serde_json::from_str(&file::read_to_string(target.join(SYNC_STATE)).unwrap()).unwrap();
-        assert!(state["links"].get("same").is_none(), "{state}");
-
-        // A malformed state file is an error, never an empty set.
-        file::write(target.join(SYNC_STATE), "{not json").unwrap();
-        let err = sync_skills(
-            &target,
-            &[skill("o", "other", "1", &other)],
-            &[installs.as_path()],
-            false,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("is not valid"), "{err}");
-
-        // Nothing to link creates nothing.
-        let empty = dir.path().join("empty");
-        let report = sync_skills(&empty, &[], &[installs.as_path()], false).unwrap();
-        assert_eq!(report, SyncReport::default());
-        assert!(!empty.exists());
     }
 
     #[test]

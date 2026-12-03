@@ -3,10 +3,10 @@ use crate::direnv::DirenvDiff;
 use crate::env::{__MISE_DIFF, PATH_KEY, TERM_WIDTH};
 use crate::env::{join_paths, split_paths};
 use crate::env_diff::{EnvDiff, EnvDiffOperation, EnvMap, env_value_matches};
-use crate::file::{self, canonicalize_cached, display_path, display_rel_path};
+use crate::file::{self, canonicalize_path_entry, display_rel_path};
 use crate::hook_env::{PREV_SESSION, WatchFilePattern};
 use crate::shell::{EXAMPLE_SHELL, ShellType, require_shell};
-use crate::toolset::{ResolveOptions, Toolset, ToolsetBuilder};
+use crate::toolset::{ResolveOptions, SplitEnv, Toolset, ToolsetBuilder};
 use crate::ui::style;
 use crate::{env, hook_env, hooks, watch_files};
 use console::truncate_str;
@@ -125,8 +125,16 @@ impl HookEnv {
         let old_output = hook_env::build_env_commands(&*shell, &old_patches);
 
         // Use env_with_path_and_split which handles caching internally
-        let (mut mise_env, env_remove, user_paths, tool_paths, env_watch_files) =
-            ts.env_with_path_and_split(&config).await?;
+        let SplitEnv {
+            env: mut mise_env,
+            env_remove,
+            mut caller_env_keys,
+            user_paths,
+            tool_paths,
+            watch_files: env_watch_files,
+        } = ts.env_with_path_and_split(&config).await?;
+        caller_env_keys.extend(config.env_results().await?.caller_env_keys.iter().cloned());
+        caller_env_keys.retain(|key| !env_remove.contains(key));
         let daemon_commands = match crate::daemons::hook_env::emit(
             &config,
             &ts,
@@ -143,11 +151,13 @@ impl HookEnv {
                 String::new()
             }
         };
-        mise_env.remove(&*PATH_KEY);
+        // PATH is emitted separately below, but the deps staleness check needs
+        // the new tool paths to see which runtimes the project now resolves.
+        let mise_path = mise_env.remove(&*PATH_KEY);
 
         // Create config_paths from user_paths for display_status and build_session
         let config_paths: IndexSet<PathBuf> = user_paths.iter().cloned().collect();
-        self.display_status(&config, &ts, &mise_env, &config_paths)
+        self.display_status(&config, &ts, &mise_env, mise_path, &config_paths)
             .await?;
 
         let mut diff = EnvDiff::new(&env::PRISTINE_ENV, mise_env.clone());
@@ -171,7 +181,11 @@ impl HookEnv {
             EnvDiffOperation::Remove(key) => !cleared_keys.contains(key.as_str()),
             _ => true,
         });
+        let kept = kept_override_patches(&old_patches, &env::PRISTINE_ENV, &diff_patches, |key| {
+            mise_env.contains_key(key) || caller_env_keys.contains(key)
+        });
         let mut patches = diff_patches;
+        patches.extend(kept);
 
         // Combine paths for __MISE_DIFF tracking (all mise-managed paths)
         let all_paths: Vec<PathBuf> = user_paths
@@ -244,12 +258,14 @@ impl HookEnv {
             // Written directly to stderr because the untrusted config's own
             // [settings] (e.g. quiet, log_level) are applied before the trust
             // check and must not be able to silence this notice.
-            for config_path in &untrusted_configs {
+            for (config_path, why) in crate::config::skipped_untrusted_configs_with_reasons() {
                 safe_eprintln!(
-                    "{} {} {} is not trusted, run `mise trust` to enable it",
+                    "{} {} {} {} {}",
                     style::eyellow("mise"),
                     style::eyellow("WARN"),
-                    display_path(config_path)
+                    style::display_path_escaped(&config_path),
+                    why.problem(),
+                    why.remedy(&config_path)
                 );
             }
         }
@@ -278,6 +294,7 @@ impl HookEnv {
         config: &Arc<Config>,
         ts: &Toolset,
         cur_env: &EnvMap,
+        path: Option<String>,
         config_paths: &IndexSet<PathBuf>,
     ) -> Result<()> {
         if self.status || Settings::get().status.show_tools {
@@ -315,6 +332,33 @@ impl HookEnv {
                     .filter(|k| !cur_env.contains_key(*k))
                     .map(|k| EnvDiffOperation::Remove(k.clone())),
             );
+            let ignore = &Settings::get().status.show_env_ignore;
+            if !ignore.is_empty() {
+                let patterns = ignore
+                    .iter()
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty())
+                    .filter_map(|p| match glob::Pattern::new(p) {
+                        Ok(pat) => Some(pat),
+                        Err(err) => {
+                            warn!("invalid pattern {p:?} in status.show_env_ignore: {err}");
+                            None
+                        }
+                    })
+                    .collect_vec();
+                let opts = glob::MatchOptions {
+                    case_sensitive: !cfg!(windows),
+                    ..Default::default()
+                };
+                env_diff.retain(|op| {
+                    let key = match op {
+                        EnvDiffOperation::Add(k, _)
+                        | EnvDiffOperation::Change(k, _)
+                        | EnvDiffOperation::Remove(k) => k,
+                    };
+                    !patterns.iter().any(|p| p.matches_with(key, opts))
+                });
+            }
             if !env_diff.is_empty() {
                 let env_diff = env_diff.into_iter().map(patch_to_status).join(" ");
                 info!("{}", format_status(&env_diff));
@@ -339,7 +383,15 @@ impl HookEnv {
             }
         }
         ts.notify_if_versions_missing(config).await;
-        crate::deps::notify_if_stale(config, cur_env);
+        if let Some(path) = path
+            && Settings::get().status.show_deps_stale
+        {
+            let mut deps_env = cur_env.clone();
+            deps_env.insert(PATH_KEY.to_string(), path);
+            crate::deps::notify_if_stale(config, &deps_env);
+        } else {
+            crate::deps::notify_if_stale(config, cur_env);
+        }
         Ok(())
     }
 
@@ -451,13 +503,15 @@ impl HookEnv {
         //
         // Use canonicalized paths for comparison to handle symlinks, relative paths,
         // and other path variants that refer to the same filesystem location.
-        let post_canonical: HashSet<PathBuf> =
-            post.iter().filter_map(|p| canonicalize_cached(p)).collect();
+        let post_canonical: HashSet<PathBuf> = post
+            .iter()
+            .filter_map(|p| canonicalize_path_entry(p))
+            .collect();
         let user_additions_set: HashSet<_> = pre.iter().chain(post_user.iter()).collect();
         let user_additions_canonical: HashSet<PathBuf> = pre
             .iter()
             .chain(post_user.iter())
-            .filter_map(|p| canonicalize_cached(p))
+            .filter_map(|p| canonicalize_path_entry(p))
             .collect();
 
         let tool_paths_filtered: Vec<PathBuf> = tool_paths
@@ -471,7 +525,7 @@ impl HookEnv {
                 if post.contains(p) {
                     return false;
                 }
-                if let Some(canonical) = canonicalize_cached(p)
+                if let Some(canonical) = canonicalize_path_entry(p)
                     && post_canonical.contains(&canonical)
                 {
                     return false;
@@ -481,7 +535,7 @@ impl HookEnv {
                 if user_additions_set.contains(p) {
                     return false;
                 }
-                if let Some(canonical) = canonicalize_cached(p)
+                if let Some(canonical) = canonicalize_path_entry(p)
                     && user_additions_canonical.contains(&canonical)
                 {
                     return false;
@@ -503,7 +557,7 @@ impl HookEnv {
                 if user_additions_set.contains(p) {
                     return false;
                 }
-                if let Some(canonical) = canonicalize_cached(p)
+                if let Some(canonical) = canonicalize_path_entry(p)
                     && user_additions_canonical.contains(&canonical)
                 {
                     return false;
@@ -634,6 +688,46 @@ impl HookEnv {
             "__MISE_SESSION".into(),
             hook_env::serialize(&session)?,
         ))
+    }
+}
+
+/// `old_patches` revert every variable the last run set, including one the user has since
+/// changed, while the new environment is computed from the changed value (`pristine`). A
+/// variable the config still declares then needs no patch of its own when it takes that value
+/// as it is (a `get_env` template, a `default` or `required` directive), so give the value
+/// back, or the revert would be the last word.
+fn kept_override_patches(
+    old_patches: &[EnvDiffOperation],
+    pristine: &EnvMap,
+    new_patches: &[EnvDiffOperation],
+    is_declared: impl Fn(&str) -> bool,
+) -> Vec<EnvDiffOperation> {
+    let patched: HashSet<&str> = new_patches.iter().map(patch_key).collect();
+    old_patches
+        .iter()
+        .filter_map(|old| {
+            let key = patch_key(old);
+            if key == PATH_KEY.as_str() || patched.contains(key) || !is_declared(key) {
+                return None;
+            }
+            let value = pristine.get(key)?;
+            match old {
+                EnvDiffOperation::Add(_, reverted) | EnvDiffOperation::Change(_, reverted)
+                    if reverted == value =>
+                {
+                    None
+                }
+                _ => Some(EnvDiffOperation::Add(key.into(), value.clone())),
+            }
+        })
+        .collect()
+}
+
+fn patch_key(patch: &EnvDiffOperation) -> &str {
+    match patch {
+        EnvDiffOperation::Add(k, _)
+        | EnvDiffOperation::Change(k, _)
+        | EnvDiffOperation::Remove(k) => k,
     }
 }
 

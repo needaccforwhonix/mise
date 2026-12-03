@@ -338,6 +338,8 @@ pub struct CmdLineRunner<'a> {
     inherit_env: bool,
     stdio: PendingStdio,
     kill_on_drop: bool,
+    /// The arguments to show in place of the real ones, see [`Self::display_args`].
+    display_args: Option<Vec<String>>,
     /// Indices of the arguments added with `raw_arg`, which a Ctrl+C group
     /// leader has to add the same way.
     #[cfg(windows)]
@@ -993,6 +995,9 @@ pub fn signal_child_tree(pid: u32, signal: nix::sys::signal::Signal) {
 /// block forever waiting for EOF and the parent would hang. After this
 /// deadline we abandon the readers — any tail output is dropped.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extra time the hashing runner gives the readers once `PIPE_DRAIN_TIMEOUT`
+/// has passed, so a starved runtime is not mistaken for a held pipe.
+const PIPE_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// Maximum amount of stdout retained for commands whose output is hidden
 /// behind a progress indicator. The tail is replayed if the command fails.
@@ -1103,6 +1108,7 @@ impl<'a> CmdLineRunner<'a> {
             inherit_env: true,
             stdio: PendingStdio::defaults(),
             kill_on_drop: false,
+            display_args: None,
             #[cfg(windows)]
             raw_args: Vec::new(),
             #[cfg(windows)]
@@ -1231,6 +1237,15 @@ impl<'a> CmdLineRunner<'a> {
         self
     }
 
+    /// Show `args` instead of the real arguments wherever this command is displayed (its debug
+    /// line and errors). For arguments that were escaped after their values were known, such as
+    /// a cmd.exe command line: escaping can change a secret's text so the redactor no longer
+    /// finds it, so the caller builds the same arguments from redacted values.
+    pub fn display_args(mut self, args: Vec<String>) -> Self {
+        self.display_args = Some(args);
+        self
+    }
+
     pub fn redact(mut self, redactions: impl IntoIterator<Item = String>) -> Self {
         self.redactor = self.redactor.with_additional(redactions);
         self
@@ -1322,6 +1337,7 @@ impl<'a> CmdLineRunner<'a> {
             self.cmd = command.into();
             self.stdio = PendingStdio::defaults();
             self.inherit_env = false;
+            self.display_args = None;
             #[cfg(windows)]
             self.raw_args.clear();
         }
@@ -1934,14 +1950,19 @@ impl<'a> CmdLineRunner<'a> {
     /// combined byte limit also prevents commands that emit indefinitely from
     /// consuming unbounded resources.
     pub async fn execute_hashes_async(self, max_output_bytes: usize) -> Result<(String, String)> {
-        self.execute_hashes_async_with_drain_timeout(max_output_bytes, PIPE_DRAIN_TIMEOUT)
-            .await
+        self.execute_hashes_async_with_drain_timeout(
+            max_output_bytes,
+            PIPE_DRAIN_TIMEOUT,
+            PIPE_DRAIN_GRACE,
+        )
+        .await
     }
 
     async fn execute_hashes_async_with_drain_timeout(
         mut self,
         max_output_bytes: usize,
         pipe_drain_timeout: Duration,
+        pipe_drain_grace: Duration,
     ) -> Result<(String, String)> {
         let _read_lock = raw_read_lock().await;
         debug!("$ {self}");
@@ -2081,19 +2102,25 @@ impl<'a> CmdLineRunner<'a> {
             }
         }
         let timed_out_by_exit = timed_out_at_exit(timeout_guard.as_ref());
-        let drain_deadline = Instant::now() + pipe_drain_timeout;
+        // The deadline measures wall-clock time, so on a starved machine it can
+        // pass while this task and the reader tasks were all unscheduled, with
+        // the pipes already closed. When it passes, give the readers one short
+        // grace window to deliver what they already have before calling the
+        // pipes held.
+        let mut drain_deadline = Instant::now() + pipe_drain_timeout;
+        let mut graced = false;
         loop {
+            // `timeout` polls the channel before the timer, so output that is
+            // already queued wins even when the deadline has passed.
             let remaining = drain_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                #[cfg(unix)]
-                signal_process_tree(id, nix::sys::signal::Signal::SIGKILL);
-                #[cfg(windows)]
-                kill_process_tree(id);
-                bail!("command output pipes did not close within {pipe_drain_timeout:?}");
-            }
             let output = match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Some(output)) => output,
                 Ok(None) => break,
+                Err(_) if !graced => {
+                    graced = true;
+                    drain_deadline = Instant::now() + pipe_drain_grace;
+                    continue;
+                }
                 Err(_) => {
                     #[cfg(unix)]
                     signal_process_tree(id, nix::sys::signal::Signal::SIGKILL);
@@ -2476,9 +2503,13 @@ impl<'a> CmdLineRunner<'a> {
             return Ok(());
         }
 
+        sandbox.validate_connect_ports()?;
+
         // Fail early if per-host network filtering is requested
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         sandbox.reject_allow_net()?;
+        #[cfg(target_os = "macos")]
+        sandbox.reject_unix_sockets()?;
 
         // Clear the inherited env so the child only sees the filtered vars, which carry the
         // essentials `SandboxConfig::filter_env` keeps (on Windows, `SystemRoot` and the rest
@@ -2508,7 +2539,10 @@ impl<'a> CmdLineRunner<'a> {
             // Rules naming a path that does not exist yet get dropped, and the
             // task is then denied. Say so here: pre_exec runs post-fork, where
             // the logger is not available.
-            if sandbox.effective_deny_read() || sandbox.effective_deny_write() {
+            if sandbox.effective_deny_read()
+                || sandbox.effective_deny_write()
+                || sandbox.effective_deny_unix()
+            {
                 sandbox.warn_missing_allow_paths();
             }
             // Likewise a kernel that cannot enforce the rules: an error from
@@ -2525,19 +2559,15 @@ impl<'a> CmdLineRunner<'a> {
             let sandbox = sandbox.clone();
             unsafe {
                 self.cmd.as_std_mut().pre_exec(move || {
-                    if sandbox.effective_deny_read()
-                        || sandbox.effective_deny_write()
-                        || sandbox.deny_process
-                    {
+                    if sandbox.needs_landlock() {
                         crate::sandbox::landlock_apply(&sandbox, &initial_program)
                             .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
-                    if sandbox.effective_deny_net() || sandbox.deny_process {
-                        crate::sandbox::seccomp_apply(
-                            sandbox.effective_deny_net(),
-                            sandbox.deny_process,
-                        )
-                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    // the filter also refuses terminal input injection, which every
+                    // sandbox needs
+                    if sandbox.restricts_more_than_env() {
+                        crate::sandbox::seccomp_apply(&sandbox)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
                     }
                     Ok(())
                 });
@@ -2857,7 +2887,10 @@ pub fn raw_write_lock_blocking() -> tokio::sync::RwLockWriteGuard<'static, ()> {
 /// as basic-auth userinfo on the URL), so redacting where the string is built
 /// covers every consumer instead of asking each one to remember.
 fn display_command(runner: &CmdLineRunner<'_>) -> String {
-    let args = runner.get_args().join(" ");
+    let args = match &runner.display_args {
+        Some(args) => args.join(" "),
+        None => runner.get_args().join(" "),
+    };
     crate::redactions::redact_global(&format!("{} {args}", runner.get_program()))
 }
 
@@ -2994,7 +3027,7 @@ where
 
 /// [`cmd_read_async_inherited_env`] for a `program` command the caller has
 /// already given its environment and working directory.
-pub(crate) async fn cmd_read_async_command(
+pub async fn cmd_read_async_command(
     mut cmd: tokio::process::Command,
     program: &str,
     args: &[&str],

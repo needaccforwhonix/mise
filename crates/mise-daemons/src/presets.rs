@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const PRESETS: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/daemon_presets.rs"));
+pub(crate) const PRESETS: &[(&str, &str)] =
+    include!(concat!(env!("OUT_DIR"), "/daemon_presets.rs"));
 
 /// Daemon table keys whose values are shell command lines. Only these render with
 /// shell-quoted paths and option values; everything else (`depends`, `dir`, …) is a
@@ -340,6 +341,11 @@ pub fn ensure_set_runnable_as_user(set: &super::DaemonSet) -> Result<()> {
 /// that `port = "auto"` offsets per worktree.
 pub fn default_port(name: &str) -> Result<u16> {
     Ok(preset(name)?.port)
+}
+
+/// The tool a preset runs, unless a daemon names another.
+pub fn default_tool(name: &str) -> Result<String> {
+    Ok(preset(name)?.tool)
 }
 
 pub fn quote(value: impl AsRef<str>) -> String {

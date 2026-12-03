@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use eyre::Result;
 use eyre::WrapErr;
-use indexmap::IndexSet;
+use indexmap::{IndexMap, IndexSet};
 use itertools::Itertools;
 use tokio::sync::OnceCell;
 use tokio::sync::{Mutex, Semaphore};
@@ -30,14 +30,52 @@ use crate::ui::install_progress::{InstallProgress, ToolProgress, install_progres
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{backend, config, hooks, runtime_symlinks, shims};
 
+/// The options of `request` that can change where its commands are found, such as `bin_path`,
+/// `filter_bins` or a `platforms` table.
+fn bin_layout_options(request: &ToolRequest) -> IndexMap<String, toml::Value> {
+    request
+        .options()
+        .opts
+        .iter()
+        .filter(|(key, _)| {
+            key.contains("bin") || key.starts_with("platforms") || *key == "rename_exe"
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// What `request` asks for, with any alias that needs no network expanded.
+fn static_selector(
+    config: &Config,
+    backend: &crate::backend::ABackend,
+    request: &ToolRequest,
+) -> String {
+    let version = request.version();
+    match config.resolve_static_alias(backend, &version) {
+        Ok(Some(alias)) => alias,
+        _ => version,
+    }
+}
+
 impl Toolset {
     async fn missing_lazy_bin_provider(
         &self,
         config: &Arc<Config>,
         bin_name: &str,
     ) -> Result<Option<ToolVersion>> {
+        // Only versions that could provide this bin need the backend-specific
+        // satisfaction check; running it for every tool would spawn e.g. rustup
+        // on each shim call.
+        let may_provide = |tv: &ToolVersion| {
+            tv.request.options().lazy == Some(true)
+                || tv.ba().matches_bin_name(bin_name)
+                || tv
+                    .ba()
+                    .registry_tool()
+                    .is_some_and(|tool| tool.provides_bin(bin_name))
+        };
         let mut providers = self
-            .list_missing_versions_for_install(config)
+            .list_missing_versions_checking(config, may_provide)
             .await
             .into_iter()
             .filter_map(|tv| {
@@ -87,15 +125,22 @@ impl Toolset {
             .is_some())
     }
 
-    /// A lazy tool's dependencies are commonly lazy themselves, so nothing else
-    /// installs them and the provider alone fails its dependency preflight.
-    async fn lazy_install_requests(
+    /// `requests` plus the missing configured tools they depend on, transitively.
+    ///
+    /// A dependency is commonly lazy itself (a lazy npm tool and a lazy `node`), so
+    /// nothing else installs it and the dependent alone fails its dependency preflight.
+    /// A dependency is added only when `may_install` allows it, the same check the
+    /// caller applies to the tool it installs: trust (see [`may_install_unasked`]) and,
+    /// for the not-found path, `auto_install_disable_tools`. A dependency it refuses is
+    /// left out, and the dependent then fails its preflight with the message that says
+    /// which dependency to install.
+    async fn with_missing_install_dependencies(
         &self,
         config: &Arc<Config>,
-        tv: &ToolVersion,
+        mut requests: Vec<ToolRequest>,
+        may_install: impl Fn(&ToolVersion) -> bool,
     ) -> Vec<ToolRequest> {
         let missing = self.list_missing_versions_for_install(config).await;
-        let mut requests = vec![tv.request.clone()];
         let mut next = 0;
         while next < requests.len() {
             let declarations = install_dependency_declarations(&requests[next]);
@@ -103,7 +148,10 @@ impl Toolset {
             for candidate in &missing {
                 // Keyed on the request, not the backend: the preflight requires every
                 // configured version of a dependency, not just the first one.
-                if declarations.matches(candidate.ba()) && !requests.contains(&candidate.request) {
+                if declarations.matches(candidate.ba())
+                    && may_install(candidate)
+                    && !requests.contains(&candidate.request)
+                {
                     requests.push(candidate.request.clone());
                 }
             }
@@ -119,6 +167,10 @@ impl Toolset {
         let Some(tv) = self.missing_lazy_bin_provider(config, bin_name).await? else {
             return Ok(None);
         };
+        // The provider passes the same check as its dependencies.
+        if !may_install_unasked(&tv, true) {
+            return Ok(None);
+        }
         // The batch can span scopes, so each tool resolves its own destination rather
         // than inheriting the provider's. The provider's own directory is still needed
         // to explain a failure that is caused by writing outside the user's install dir.
@@ -136,7 +188,11 @@ impl Toolset {
             },
             ..Default::default()
         };
-        let requests = self.lazy_install_requests(config, &tv).await;
+        let requests = self
+            .with_missing_install_dependencies(config, vec![tv.request.clone()], |dep| {
+                may_install_unasked(dep, true)
+            })
+            .await;
         let installed = self
             .install_all_versions(config, requests, &install_options)
             .await
@@ -280,10 +336,11 @@ impl Toolset {
                 .auto_install_disable_tools
                 .as_ref()
                 .is_none_or(|tools| !tools.contains(&tv.ba().short))
+            && may_install_unasked(tv, true)
     }
 
     /// sets the options on incoming requests to install to whatever is already in the toolset
-    /// this handles the use-case where you run `mise use ubi:cilium/cilium-cli` (without CLi options)
+    /// this handles the use-case where you run `mise use github:cilium/cilium-cli` (without CLi options)
     /// but this tool has options inside mise.toml
     pub(super) fn init_request_options(&self, requests: &mut Vec<ToolRequest>) {
         for tr in requests {
@@ -343,6 +400,9 @@ impl Toolset {
         // key, rather than just their backend, so that private runtimes are not
         // returned to callers such as `mise use` and persisted as user tools.
         let private_dependency_keys = self.add_private_install_dependencies(&mut versions)?;
+        for request in &versions {
+            crate::backend::npm::ensure_node_option_unlocked(config, request, opts.locked)?;
+        }
         ensure_compatible_install_requests(&versions)?;
         ensure_safe_install_options(&versions)?;
 
@@ -428,6 +488,13 @@ impl Toolset {
             .filter(|tv| tv.install_satisfied != Some(true))
             .map(InstalledToolInfo::from)
             .collect();
+        // What this batch did install, whose links the rebuild after a failure
+        // may repair even in a dir this user cannot write.
+        let installed_paths = installed
+            .iter()
+            .filter(|tv| tv.install_satisfied != Some(true))
+            .map(ToolVersion::install_path)
+            .collect_vec();
         let failed_backends = attempted_failures
             .iter()
             .filter_map(|tr| tr.backend().ok())
@@ -466,8 +533,13 @@ impl Toolset {
                 debug!("error resolving versions after install: {err:#}");
             }
             if !failed_backends.is_empty()
-                && let Err(err) =
-                    runtime_symlinks::rebuild_for_backends(config, self, failed_backends).await
+                && let Err(err) = runtime_symlinks::rebuild_for_backends(
+                    config,
+                    self,
+                    failed_backends,
+                    &installed_paths,
+                )
+                .await
             {
                 warn!("failed to restore runtime symlinks after install failure: {err:#}");
             }
@@ -482,14 +554,19 @@ impl Toolset {
                 debug!("error resolving versions after install: {err:#}");
             }
             if !failed_backends.is_empty()
-                && let Err(err) =
-                    runtime_symlinks::rebuild_for_backends(config, self, failed_backends).await
+                && let Err(err) = runtime_symlinks::rebuild_for_backends(
+                    config,
+                    self,
+                    failed_backends,
+                    &installed_paths,
+                )
+                .await
             {
                 warn!("failed to restore runtime symlinks after install failure: {err:#}");
             }
         }
         if !opts.dry_run {
-            crate::packslip::auto_sync_skills(config).await;
+            crate::skills::auto_sync_skills(config).await;
         }
 
         // Debug logging for successful installations
@@ -579,7 +656,7 @@ impl Toolset {
                 &hook_ts,
                 Hooks::Postinstall,
                 None,
-                Some(&installed_tools),
+                Some(hooks::HookTools::Installed(&installed_tools)),
                 opts.dry_run,
                 opts.global_hooks_only,
             )
@@ -613,15 +690,14 @@ impl Toolset {
         let mut private_dependency_keys = HashSet::new();
         let mut next = 0;
         while next < versions.len() {
-            // Only the PyPI selector owns a private runtime. Do not inspect
-            // every backend's install metadata here: an ordinary unknown tool
-            // must continue through the installer so its failure is rendered
-            // as `Failed to install <tool>`, rather than escaping this setup
-            // phase without install context.
-            let mut dependencies =
-                crate::backend::pipx::selected_python_dependency(&versions[next])?
-                    .into_iter()
-                    .collect_vec();
+            // Only a runtime selector (pipx `python`, npm `node`) owns a private
+            // runtime. Do not inspect every backend's install metadata here: an
+            // ordinary unknown tool must continue through the installer so its
+            // failure is rendered as `Failed to install <tool>`, rather than
+            // escaping this setup phase without install context.
+            let mut dependencies = crate::backend::selected_runtime_dependency(&versions[next])?
+                .into_iter()
+                .collect_vec();
             // A selector-owned runtime is resolved in the consumer's source
             // scope, but its installer options still come from the effective
             // configured runtime request. Apply those before duplicate and
@@ -904,11 +980,48 @@ impl Toolset {
         if should_refresh_remote_versions(tr, &pre_resolve_backend, &resolve_options) {
             resolve_options.refresh_remote_versions = true;
         }
-        let mut tv = crate::ui::resolve_progress::scope(
+        let resolved = crate::ui::resolve_progress::scope(
             tool_progress.map(|p| p.reporter()),
             tr.resolve(config, &resolve_options),
         )
-        .await?;
+        .await;
+        let kept = installed_version_newer_than_cutoff(
+            config,
+            tr,
+            resolved.as_ref().ok(),
+            &pre_resolve_backend,
+            opts,
+            &resolve_options,
+        )
+        .await;
+        // `latest` under the cutoff names an older release than one already
+        // installed, so installing it would only add a version that `mise prune`
+        // removes. Keep the installed one, as every command that resolves
+        // `latest` without asking the remote does, but only when that resolution
+        // is itself installed: a graph-locked installation a fresh request cannot
+        // reuse would otherwise be installed a second time.
+        let kept_tv = if kept.is_some() {
+            match tr
+                .resolve(
+                    config,
+                    &ResolveOptions {
+                        latest_versions: false,
+                        ..resolve_options.clone()
+                    },
+                )
+                .await
+            {
+                Ok(tv) if pre_resolve_backend.is_version_installed(config, &tv, true) => Some(tv),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut tv = if let Some(tv) = kept_tv {
+            tv
+        } else {
+            resolved?
+        };
         let backend = tv.backend()?;
         backend::ensure_backend_enabled(&backend.get_type())?;
         crate::lockfile::ensure_locked_url_matches_version(
@@ -916,7 +1029,12 @@ impl Toolset {
             &backend.get_platform_key_for(&tv),
         )?;
         tv.ba()
-            .warn_if_locked_backend_superseded(&tv.version, tv.request.lockfile_owner_source());
+            .warn_if_locked_backend_superseded(
+                &tv.version,
+                tv.request.lockfile_owner_source(),
+                tv.request.options().opts.contains_key("checksum"),
+            )
+            .await;
         let install_dir = opts.install_dir.clone().or_else(|| {
             opts.scoped_install_dirs
                 .then(|| scope_installs_dir(tr))
@@ -1024,28 +1142,105 @@ impl Toolset {
         installed_version_ships_bin(config, &installed, tv, bin_name).await
     }
 
+    /// Whether [`Self::install_missing_bin`] could find a provider of `bin_name` once these
+    /// tools are resolved. It reads only the registry and what is installed, so it answers for
+    /// an unresolved toolset, and a command nothing configured provides (a typo, usually)
+    /// costs no version lookup. `false` means there is nothing to install; `true` is no
+    /// promise that there is.
+    pub async fn may_provide_bin(&self, config: &Arc<Config>, bin_name: &str) -> bool {
+        let registry_provides = self.versions.keys().any(|ba| {
+            REGISTRY
+                .get(&ba.short)
+                .is_some_and(|tool| tool.provides_bin(bin_name))
+        });
+        if registry_provides {
+            return true;
+        }
+        let Ok(installed) = self.list_installed_versions(config).await else {
+            // Unknown is not "no": let the caller resolve and report the error.
+            return true;
+        };
+        for (backend, tvl) in self.list_versions_by_plugin() {
+            // A `path:` version lives outside the installs directory, so nothing lists it.
+            let linked = tvl.requests.iter().filter_map(|request| {
+                let selector = static_selector(config, &backend, request);
+                selector.strip_prefix("path:")?;
+                let path = match request {
+                    ToolRequest::Path { .. } => request.clone(),
+                    _ => ToolRequest::new_with_options(
+                        request.ba().clone(),
+                        &selector,
+                        request.options(),
+                        request.source().clone(),
+                    )
+                    .ok()?,
+                };
+                Some(ToolVersion::new(path, selector))
+            });
+            let mut candidates = linked.collect_vec();
+            let listed = installed
+                .iter()
+                .filter(|(p, _)| p.ba() == backend.ba())
+                .map(|(_, tv)| tv);
+            // With several requests, one that selects an installed version may lend it options
+            // (`bin_path`, say) the listing lacks. Which version that is takes resolving, and
+            // `which` under any other request's options can rewrite an install's links
+            // (`filter_bins`), so that case is left to resolution.
+            if tvl.requests.len() > 1
+                && listed.clone().any(|tv| {
+                    let listed_layout = bin_layout_options(&tv.request);
+                    tvl.requests
+                        .iter()
+                        .any(|request| bin_layout_options(request) != listed_layout)
+                })
+            {
+                return true;
+            }
+            candidates.extend(listed.cloned());
+            for tv in candidates {
+                if let Ok(Some(_bin)) = backend.which(config, &tv, bin_name).await {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Installs the missing configured versions of the tools that provide `bin_name`. `typed`
+    /// says whether the user typed the command that wants the bin, as with a shim, rather than
+    /// the shell asking after a mistyped command: without a typed command, a tool an untrusted
+    /// file lists is not installed. See [`may_install_unasked`].
     pub async fn install_missing_bin(
         &mut self,
         config: &mut Arc<Config>,
         bin_name: &str,
+        typed: bool,
     ) -> Result<Option<Vec<ToolVersion>>> {
+        let may_install = |tv: &ToolVersion| {
+            may_install_unasked(tv, typed)
+                && match &Settings::get().auto_install_disable_tools {
+                    Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
+                    None => true,
+                }
+        };
         // Registry bin metadata is the only provider signal available before a tool has ever
         // been installed. Prefer those configured providers, applying registry override order,
         // before falling back to executable discovery from existing installs.
         let mut plugins = IndexSet::new();
+        // Only the registry providers of this bin need the backend-specific
+        // satisfaction check. Running it for every configured tool would spawn
+        // e.g. rustup on each inactive shim call.
+        let provides_bin = |tv: &ToolVersion| {
+            REGISTRY
+                .get(&tv.ba().short)
+                .is_some_and(|tool| tool.provides_bin(bin_name))
+        };
         let mut registry_providers = self
-            .list_missing_versions_for_install(config)
+            .list_missing_versions_checking(config, provides_bin)
             .await
             .into_iter()
-            .filter(|tv| {
-                REGISTRY
-                    .get(&tv.ba().short)
-                    .is_some_and(|tool| tool.provides_bin(bin_name))
-            })
-            .filter(|tv| match &Settings::get().auto_install_disable_tools {
-                Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
-                None => true,
-            })
+            .filter(provides_bin)
+            .filter(may_install)
             .map(|tv| eyre::Ok((tv.backend()?, tv)))
             .collect::<Result<Vec<_>>>()?;
         Self::sort_by_overrides(&mut registry_providers)?;
@@ -1085,20 +1280,31 @@ impl Toolset {
         // Install missing versions for backends that provide this bin
         for plugin in plugins {
             let versions = self
-                .list_missing_versions_for_install(config)
+                .list_missing_versions_checking(config, |tv| tv.ba() == &**plugin.ba())
                 .await
                 .into_iter()
                 .filter(|tv| tv.ba() == &**plugin.ba())
-                .filter(|tv| match &Settings::get().auto_install_disable_tools {
-                    Some(disable_tools) => !disable_tools.contains(&tv.ba().short),
-                    None => true,
-                })
+                .filter(may_install)
                 .map(|tv| tv.request)
                 .collect_vec();
             if !versions.is_empty() {
+                // The provider fails its dependency preflight unless the configured tools
+                // it depends on are installed as well, and those are commonly lazy (#16292).
                 let versions = self
-                    .install_all_versions(config, versions.clone(), &InstallOptions::default())
+                    .with_missing_install_dependencies(config, versions, may_install)
+                    .await;
+                // The batch can span config scopes, so each tool resolves its own
+                // destination, as on the lazy path.
+                let install_options = InstallOptions {
+                    scoped_install_dirs: true,
+                    ..Default::default()
+                };
+                let mut versions = self
+                    .install_all_versions(config, versions, &install_options)
                     .await?;
+                // Callers take the first installed version that has the bin, which has to
+                // be the provider rather than a dependency that happens to ship one too.
+                versions.sort_by_key(|tv| tv.ba() != &**plugin.ba());
                 if !versions.is_empty() {
                     let ts = config
                         .get_toolset_with_opts(&ResolveOptions::without_lockfile_warnings())
@@ -1111,7 +1317,7 @@ impl Toolset {
                     )
                     .await?;
                 }
-                for tv in &versions {
+                for tv in versions.iter().filter(|tv| tv.ba() == &**plugin.ba()) {
                     let backend = tv.backend()?;
                     if backend.which(config, tv, bin_name).await?.is_some() {
                         return Ok(Some(versions));
@@ -1127,20 +1333,44 @@ impl Toolset {
         config: &Arc<Config>,
         dry_run: bool,
     ) -> Result<()> {
-        Self::ensure_config_plugins_installed_from_urls(config, &config.repo_urls, dry_run).await
+        Self::ensure_config_plugins_installed_from_urls(config, &config.repo_urls, dry_run)
+            .await
+            .map(|_| ())
     }
 
-    /// Install all plugins from an explicit plugin URL map.
+    /// Install the plugins of the [plugins] config section that are missing and
+    /// reload the config if any were installed.
+    ///
+    /// A plugin decides which idiomatic version files map to its tool, and the
+    /// config reads those when it loads. A plugin installed afterwards would
+    /// leave its version files unread until the next run.
+    pub async fn install_config_plugins_and_reload(
+        config: Arc<Config>,
+        dry_run: bool,
+    ) -> Result<Arc<Config>> {
+        let installed =
+            Self::ensure_config_plugins_installed_from_urls(&config, &config.repo_urls, dry_run)
+                .await?;
+        if installed {
+            Config::reset().await
+        } else {
+            Ok(config)
+        }
+    }
+
+    /// Install all plugins from an explicit plugin URL map. Returns whether a
+    /// plugin was installed.
     pub async fn ensure_config_plugins_installed_from_urls(
         config: &Arc<Config>,
         repo_urls: &HashMap<String, String>,
         dry_run: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if repo_urls.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let mpr = MultiProgressReport::get();
+        let mut installed = false;
 
         for (plugin_key, url) in repo_urls {
             let (plugin_type, name) = PluginType::from_plugin_entry(plugin_key, url);
@@ -1167,9 +1397,10 @@ impl Toolset {
                 plugin
                     .ensure_installed(config, &mpr, false, dry_run)
                     .await?;
+                installed |= !dry_run && plugin.is_installed();
             }
         }
-        Ok(())
+        Ok(installed)
     }
 }
 
@@ -1186,6 +1417,34 @@ fn scope_installs_dir(tr: &ToolRequest) -> Option<PathBuf> {
         .filter(|dir| dir != *crate::dirs::INSTALLS)
 }
 
+/// Whether a missing `tv` may be installed without asking. A plain tool list loads without
+/// trust because it is inert until the user installs it, so a command the user typed (`typed`)
+/// is the consent to install what an untrusted file lists. A process that requires explicit
+/// trust (the `mise run` of a task hook, an MCP request) has no typed command behind it, and
+/// neither has the shell's command-not-found handler: there only a trusted config's tools are
+/// installed.
+fn may_install_unasked(tv: &ToolVersion, typed: bool) -> bool {
+    (typed && !config::config_file::requires_explicit_trust()) || requested_by_trusted_config(tv)
+}
+
+/// Whether the config file that asked for `tv` is the user's own or one they trusted. A tool no
+/// config file asked for (an argument, an env var, a tool stub that was run) was named by
+/// whoever started the command.
+fn requested_by_trusted_config(tv: &ToolVersion) -> bool {
+    match tv.request.source() {
+        ToolSource::ToolVersions(path)
+        | ToolSource::MiseToml(path)
+        | ToolSource::MiseTomlDaemon(path)
+        | ToolSource::IdiomaticVersionFile(path) => {
+            config::is_global_config(path) || config::config_file::is_path_trusted(path)
+        }
+        ToolSource::ToolStub(_)
+        | ToolSource::Argument
+        | ToolSource::Environment(..)
+        | ToolSource::Unknown => true,
+    }
+}
+
 fn lazy_bin_names_eq(configured: &str, requested: &str) -> bool {
     if cfg!(windows) {
         shims::command_name_without_exe_suffix(configured)
@@ -1200,6 +1459,53 @@ fn ensure_safe_install_options(versions: &[ToolRequest]) -> Result<()> {
         request.ensure_safe_install_options()?;
     }
     Ok(())
+}
+
+/// The installed version to keep when a configured `latest` resolved under a
+/// release-age cutoff would install an older release (or none at all, when the
+/// cutoff hides every release) while an installed version is newer than the
+/// cutoff allows. Versions are never ordered here: the version kept is the one
+/// the installed-only resolution picks, and it counts only when the cutoff
+/// hides it, which makes it newer than anything the cutoff selects.
+async fn installed_version_newer_than_cutoff(
+    config: &Arc<Config>,
+    tr: &ToolRequest,
+    resolved: Option<&ToolVersion>,
+    backend: &crate::backend::ABackend,
+    opts: &InstallOptions,
+    resolve_options: &ResolveOptions,
+) -> Option<String> {
+    if opts.force
+        || opts.install_dir.is_some()
+        || !resolve_options.latest_versions
+        || matches!(tr.source(), ToolSource::Argument)
+        || !matches!(tr, ToolRequest::Version { version, .. } if version == "latest")
+    {
+        return None;
+    }
+    let before = tr.resolve_options(resolve_options).ok()?.before_date?;
+    if resolved.is_some_and(|tv| backend.list_installed_versions().contains(&tv.version)) {
+        return None;
+    }
+    let kept = backend.latest_installed_version(None).ok()??;
+    let hidden = backend
+        .versions_hidden_by_before_date(config, "latest", before, Some(&tr.options()))
+        .await
+        .ok()?;
+    // A graph-locked installation is listed as `<version>~uv|aube~<16 hex>`;
+    // the remote lists the bare version.
+    let kept_version = kept
+        .rsplit_once('~')
+        .filter(|(_, digest)| digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|(rest, _)| {
+            rest.strip_suffix("~uv")
+                .or_else(|| rest.strip_suffix("~aube"))
+        })
+        .unwrap_or(kept.as_str());
+    hidden
+        .iter()
+        .any(|v| v.version == kept_version)
+        .then_some(kept)
 }
 
 /// Whether install-time resolution should refresh the remote-versions cache

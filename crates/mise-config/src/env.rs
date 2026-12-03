@@ -5,7 +5,6 @@ use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use crate::deprecation::{Deprecation, report};
 use crate::env_value::EnvValue;
 
 use serde::de::Visitor;
@@ -147,6 +146,22 @@ pub enum PathPosition {
     Append,
 }
 
+/// How much of a value is already rendered. mise sets this on the values one task hands to
+/// another: they were rendered where they were written and are data from then on, so text a
+/// template substituted into them (a directory name, an argument, exec() output) is never
+/// evaluated as a template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Rendered {
+    /// A value as a config file wrote it: templates are rendered, then `$VAR` is expanded.
+    #[default]
+    No,
+    /// Templates are rendered, as in the `env` of a `depends`, `depends_post` or `run` entry,
+    /// which the declaring task renders; `$VAR` is expanded where the value is applied.
+    Templates,
+    /// Final text, as in the resolved env a task passes to the tasks its `run` entries start.
+    Final,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnvDirectiveOptions {
     #[serde(default)]
@@ -167,6 +182,9 @@ pub struct EnvDirectiveOptions {
     /// `[vars]` only: ask for this value once and remember the answer on this machine.
     #[serde(default)]
     pub prompt: Option<String>,
+    /// A value (`KEY = value`) only. mise sets it and a config file cannot: see [`Rendered`].
+    #[serde(skip)]
+    pub rendered: Rendered,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -188,7 +206,7 @@ pub enum EnvDirective {
     Path(String, EnvDirectiveOptions),
     /// run a bash script and apply the resulting env diff
     Source(String, EnvDirectiveOptions),
-    /// [experimental] age-encrypted value
+    /// age-encrypted value
     Age {
         key: String,
         value: String,
@@ -221,6 +239,15 @@ impl EnvDirective {
             | EnvDirective::PythonVenv { options: opts, .. }
             | EnvDirective::Module(_, _, opts) => opts,
         }
+    }
+
+    /// `key = value` for a value that a task has already rendered. See [`Rendered`].
+    pub fn rendered(key: String, value: String, rendered: Rendered) -> Self {
+        let options = EnvDirectiveOptions {
+            rendered,
+            ..Default::default()
+        };
+        Self::Val(key, value, options)
     }
 }
 
@@ -323,21 +350,17 @@ impl<'de> de::Deserialize<'de> for EnvList {
                 let mut env = vec![];
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "_" | "mise" => {
-                            if key == "mise" {
-                                report(Deprecation::EnvMise);
-                            }
+                        "_" => {
                             #[derive(Deserialize)]
                             #[serde(untagged)]
                             enum MiseTomlEnvDirectiveValue {
                                 Single {
-                                    #[serde(alias = "value")]
                                     path: String,
                                     #[serde(flatten)]
                                     options: EnvDirectiveOptions,
                                 },
                                 Multiple {
-                                    #[serde(alias = "value", alias = "values", alias = "paths")]
+                                    #[serde(alias = "paths")]
                                     path: Vec<String>,
                                     #[serde(flatten)]
                                     options: EnvDirectiveOptions,
@@ -352,25 +375,8 @@ impl<'de> de::Deserialize<'de> for EnvList {
                                     D: Deserializer<'de>,
                                 {
                                     let value = toml::Value::deserialize(deserializer)?;
-                                    let (uses_value, uses_values) = value
-                                        .as_table()
-                                        .map(|table| {
-                                            (
-                                                table.contains_key("value"),
-                                                table.contains_key("values"),
-                                            )
-                                        })
-                                        .unwrap_or_default();
                                     let directive = MiseTomlEnvDirectiveValue::deserialize(value)
                                         .map_err(de::Error::custom)?;
-
-                                    if uses_value {
-                                        report(Deprecation::DirectiveValue);
-                                    }
-                                    if uses_values {
-                                        report(Deprecation::DirectiveValues);
-                                    }
-
                                     Ok(MiseTomlEnvDirective(directive))
                                 }
                             }
@@ -702,6 +708,7 @@ impl<'de> de::Deserialize<'de> for EnvList {
                                         find_up: false,
                                         prompt: None,
                                         position: PathPosition::default(),
+                                        rendered: Rendered::No,
                                     },
                                 });
                             }

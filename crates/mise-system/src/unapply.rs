@@ -129,6 +129,15 @@ pub async fn plan(
             });
             continue;
         }
+        // Removing the block would take the whole file, which something else owns.
+        if file.is_block() {
+            unapply.skipped.push(Skip {
+                kind: "file",
+                name: file.path.to_string_lossy().into_owned(),
+                reason: "a block in a file mise does not own is removed by hand".into(),
+            });
+            continue;
+        }
         let Some(removal) = classify(&file.plan()?.action, "file", &file.path, opts, &mut unapply)
         else {
             continue;
@@ -648,6 +657,12 @@ pub async fn execute(
     let mut dotfile_plan = files::plan_unapply(&unapply.dotfiles, &dotfile_opts)?;
     files::resolve_unapply(config, &mut dotfile_plan, &dotfile_opts, secrets)?;
     edits::validate_unapply(&edit_plan)?;
+    let removes_files = !unapply.files.is_empty() || !unapply.directories.is_empty();
+    let accounts = if removes_files && crate::accounts::SUPPORTED {
+        Some(crate::accounts::requests_from_config(config)?)
+    } else {
+        None
+    };
 
     if !unapply.edits.is_empty() {
         edits::execute_unapply(&edit_plan, &edit_opts)?;
@@ -656,17 +671,13 @@ pub async fn execute(
         files::execute_unapply(config, &dotfile_plan, &dotfile_opts)?;
     }
 
-    if !unapply.files.is_empty() || !unapply.directories.is_empty() {
-        let accounts = if cfg!(target_os = "linux") {
-            Some(crate::accounts::requests_from_config(config)?)
-        } else {
-            None
-        };
+    if removes_files {
         managed_files::apply_with_accounts(
             &unapply.files,
             &unapply.directories,
             accounts.as_ref(),
             false,
+            managed_files::MissingPrincipals::Fail,
             opts.dry_run,
             true,
         )?;

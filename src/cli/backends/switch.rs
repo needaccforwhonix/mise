@@ -20,6 +20,10 @@ use crate::toolset::{InstallOptions, ResolveOptions, ToolVersion, Toolset};
 /// same versions, relocks them to record the new backend's checksums and URLs,
 /// and reinstalls installed versions so they come from the new backend.
 ///
+/// A tool is left alone when the registry's backend is an `aqua:` recipe that
+/// does not support this platform. Naming such a tool is an error, and nothing
+/// is switched. Other backends and release assets are not checked.
+///
 /// It covers the lockfiles `mise lock` writes: the current project's, or the
 /// global config's with `--global`.
 #[derive(Debug, usage_rs::Args)]
@@ -66,7 +70,18 @@ struct Switch {
 impl BackendsSwitch {
     pub(super) async fn run(self) -> Result<()> {
         let config = Config::get().await?;
-        let switches = self.find_switches(&config).await?;
+        let (switches, unsupported) = self.find_switches(&config).await?;
+        if !unsupported.is_empty() {
+            if !self.tool.is_empty() {
+                bail!("cannot switch {}", unsupported.join(", "));
+            }
+            for tool in &unsupported {
+                warn!("not switching {tool}");
+            }
+            if switches.is_empty() {
+                return Ok(());
+            }
+        }
         if switches.is_empty() {
             let scope = if self.global { "global" } else { "project" };
             if self.tool.is_empty() {
@@ -82,7 +97,7 @@ impl BackendsSwitch {
             );
         }
 
-        let missing = self.switch(switches).await?;
+        let missing = Box::pin(self.switch(switches)).await?;
         if !missing.is_empty() {
             bail!(
                 "did not switch {}: the entry is not in that lockfile yet (a legacy monorepo lockfile, for example); run `mise lock` first",
@@ -298,12 +313,16 @@ impl BackendsSwitch {
                 .iter()
                 .map(|short| ToolArg::from_str(short))
                 .collect::<Result<Vec<_>>>()?;
-            Lock {
-                platform: platforms,
-                lockfiles: Some(BTreeSet::from([path.clone()])),
-                ..self.lock(tool)
-            }
-            .run()
+            // Boxed: the `mise lock` future is deep enough that laying it out
+            // inline in this one overflows rustc's query depth on Windows.
+            Box::pin(
+                Lock {
+                    platform: platforms,
+                    lockfiles: Some(BTreeSet::from([path.clone()])),
+                    ..self.lock(tool)
+                }
+                .run(),
+            )
             .await?;
         }
         let missing = needs_platforms
@@ -342,6 +361,7 @@ impl BackendsSwitch {
             minimum_release_age: None,
             upgrade: false,
             sidecars: false,
+            check: false,
             lockfiles: None,
         }
     }
@@ -385,13 +405,25 @@ impl BackendsSwitch {
     }
 
     /// Every configured tool, or each named one, that a lock entry in this
-    /// command's scope keeps on a backend the registry has replaced.
-    async fn find_switches(&self, config: &Arc<Config>) -> Result<Vec<Switch>> {
+    /// command's scope keeps on a backend the registry has replaced. Also
+    /// returns why each tool whose new backend cannot install it here is left
+    /// out.
+    async fn find_switches(&self, config: &Arc<Config>) -> Result<(Vec<Switch>, Vec<String>)> {
         let mut switches: Vec<Switch> = vec![];
+        let mut unsupported: BTreeMap<(PathBuf, String), String> = BTreeMap::new();
         for (lockfile, tv) in self.scoped_versions(config).await? {
             let short = tv.short().to_string();
             for (from, version, current) in self.superseded_entries(&lockfile, &tv)? {
                 if !self.selected(&short, &version, &from) {
+                    continue;
+                }
+                // The config resolves to `tv.version` here, whether the entry
+                // is that version or a stale one the relock replaces with it.
+                if let Some(reason) = unsupported_replacement(&short, &tv.version).await {
+                    unsupported.insert(
+                        (lockfile.clone(), short.clone()),
+                        format!("{short}@{} {reason}", tv.version),
+                    );
                     continue;
                 }
                 match switches
@@ -418,7 +450,9 @@ impl BackendsSwitch {
                 }
             }
         }
-        Ok(switches)
+        // Another config's request for the same tool must not move it either.
+        switches.retain(|s| !unsupported.contains_key(&(s.lockfile.clone(), s.short.clone())));
+        Ok((switches, unsupported.into_values().collect()))
     }
 
     /// The backend and version of each lock entry in `lockfile` that keeps
@@ -511,10 +545,23 @@ impl BackendsSwitch {
             ..Default::default()
         };
         let mut ts = config.get_toolset().await?.clone();
-        ts.install_all_versions(&mut config, requests, &opts)
-            .await?;
+        // Boxed like the relock: installing locks the new versions, and that
+        // future laid out inline overflows rustc's query depth on Windows.
+        Box::pin(ts.install_all_versions(&mut config, requests, &opts)).await?;
         Ok(())
     }
+}
+
+/// Why the registry's backend for `short` at `version` cannot install it on
+/// this platform, if it is known not to.
+async fn unsupported_replacement(short: &str, version: &str) -> Option<String> {
+    let full = crate::registry::REGISTRY
+        .get(short)?
+        .backends_for_version(Some(version))
+        .first()
+        .copied()?;
+    let reason = crate::backend::platform_unsupported_reason(short, full, version).await?;
+    Some(format!("to {full}: {reason}"))
 }
 
 /// A lockfile and its graph sidecar directory as they were before the switch.

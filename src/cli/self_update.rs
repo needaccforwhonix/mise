@@ -16,7 +16,7 @@ use crate::platform::{ARCH, OS};
 use std::ffi::OsStr;
 #[cfg(windows)]
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -71,7 +71,7 @@ pub(crate) async fn maybe_auto_update(
         enabled: settings.self_update.auto.is_on(),
         offline: settings.offline(),
         prefer_offline: settings.prefer_offline(),
-        ci: settings.ci || ci_info::is_ci(),
+        ci: settings.ci || *mise_util::env::IS_CI,
         attended: console::user_attended_stderr(),
         already_reexecuted: env::var_os(AUTO_UPDATE_REEXEC_ENV).is_some(),
         self_update_available: SelfUpdate::is_available(),
@@ -110,8 +110,15 @@ pub(crate) async fn maybe_auto_update(
     // The marker above is the auto-update throttle. Bypass the separate shared
     // version cache so a shorter-lived `mise version` lookup cannot make this
     // due check accept stale data and advance the marker for another interval.
-    let Some(version) = crate::cli::version::check_for_new_version(Duration::ZERO).await else {
-        return Ok(());
+    let version = match crate::cli::version::lookup_new_version(Duration::ZERO).await {
+        Some(Some(version)) => version,
+        // Up to date: a mise update that failed before is no longer in the way.
+        Some(None) => {
+            crate::tool_update::record_result(crate::tool_update::SELF_UPDATE_ID, &Ok(()));
+            return Ok(());
+        }
+        // A failed lookup says nothing about an earlier failed update.
+        None => return Ok(()),
     };
 
     let update = SelfUpdate {
@@ -125,8 +132,101 @@ pub(crate) async fn maybe_auto_update(
         debug!("automatic mise update failed: {err:#}");
         return Ok(());
     }
+    // A failed update recorded for `tool_update.self_update_first` is over.
+    crate::tool_update::record_result(crate::tool_update::SELF_UPDATE_ID, &Ok(()));
     drop(update_lock);
     reexec(args, original_cwd)
+}
+
+/// Updates mise to the newest release, failing if it can't.
+pub(crate) async fn update_now() -> Result<()> {
+    SelfUpdate {
+        version: None,
+        force: false,
+        yes: true,
+        no_plugins: false,
+        minimum_release_age: None,
+    }
+    .run()
+    .await
+}
+
+/// Updates mise before an automatic tool update when
+/// `tool_update.self_update_first` is on, so the tools update with the new
+/// binary. Unlike [`maybe_auto_update`] it never re-executes and reports a
+/// failed update, so the caller can skip the tools. Returns whether mise was
+/// updated, in which case this process still runs the old code and the caller
+/// must continue in a new one.
+///
+/// A failed update is recorded for `mise doctor` and stays in force until a
+/// later check succeeds, so every tool in the interval is skipped, not just
+/// the first.
+pub(crate) async fn update_before_tools() -> Result<bool> {
+    use crate::tool_update::{
+        SELF_UPDATE_ID, record_result, recorded_failure, recorded_failure_age,
+    };
+
+    let settings = Settings::get();
+    if !settings.tool_update.self_update_first
+        || !settings.self_update.auto.is_on()
+        || settings.offline()
+        || settings.prefer_offline()
+        || settings.ci
+        || *mise_util::env::IS_CI
+        || !SelfUpdate::is_available()
+    {
+        return Ok(false);
+    }
+    let lock_path = crate::dirs::CACHE.join("auto-update");
+    let Some(_lock) = crate::lock_file::LockFile::new(&lock_path).try_lock()? else {
+        // The tools must not update under a mise that is being replaced.
+        bail!("another mise process is updating mise; skipping the tool updates this time");
+    };
+    let last_check_path = crate::dirs::CACHE.join("auto-update-last-check");
+    let check_duration = settings.self_update_check_duration()?;
+    // A check made after the failure that did not clear it (an interactive one
+    // whose lookup failed) leaves the failure out of date: check again now
+    // instead of skipping the tools until the interval is up.
+    let failure_outdated = recorded_failure_age(SELF_UPDATE_ID)
+        .zip(crate::file::modified_duration(&last_check_path).ok())
+        .is_some_and(|(failure, check)| failure > check);
+    if !failure_outdated && !auto_update_check_due(&last_check_path, check_duration) {
+        return match recorded_failure(SELF_UPDATE_ID) {
+            Some(failure) => bail!("{}", failure.error),
+            None => Ok(false),
+        };
+    }
+    let result = async {
+        // A failed lookup leaves the check due, so the next pass tries again,
+        // and skips the tools meanwhile: they are not updated under a mise
+        // that was never checked.
+        let Some(version) = crate::cli::version::lookup_new_version(Duration::ZERO).await else {
+            bail!("could not check for a new mise release");
+        };
+        crate::file::write(&last_check_path, "")?;
+        let Some(version) = version else {
+            return Ok(false);
+        };
+        let update = SelfUpdate {
+            version: Some(version),
+            force: false,
+            yes: true,
+            no_plugins: true,
+            minimum_release_age: None,
+        };
+        update.run_with_age_policy(true).await?;
+        Ok(true)
+    }
+    .await
+    .map_err(|err: eyre::Report| eyre::eyre!("updating mise before the tools failed: {err:#}"));
+    record_result(
+        SELF_UPDATE_ID,
+        &result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|e| eyre::eyre!("{e:#}")),
+    );
+    result
 }
 
 /// Returns whether the automatic-update attempt marker has expired.
@@ -179,6 +279,8 @@ fn reexec(_args: &[String], original_cwd: Option<&std::path::Path>) -> Result<()
     use std::os::unix::process::CommandExt;
 
     let mut command = build_reexec_command(std::env::args_os().skip(1), original_cwd);
+    // `exec()` runs no destructors, so the guard in `main` would never delete them.
+    crate::http::release_invocation_downloads();
     let err = command.exec();
     warn!("mise was updated but could not re-execute the command: {err}");
     Ok(())
@@ -326,7 +428,7 @@ fn sweep_helper_orphans() {
 /// A file whose size cannot be read is still reported, at 0 — it exists, which is the part that
 /// matters, and the size is decoration.
 #[cfg(windows)]
-pub(crate) fn helper_orphans() -> Vec<(std::path::PathBuf, u64)> {
+pub(crate) fn helper_orphans() -> Vec<(PathBuf, u64)> {
     let Some(stem) = current_exe_stem() else {
         return Vec::new();
     };
@@ -334,7 +436,7 @@ pub(crate) fn helper_orphans() -> Vec<(std::path::PathBuf, u64)> {
 }
 
 #[cfg(windows)]
-fn helper_orphans_in(dir: &std::path::Path, stem: &str) -> Vec<(std::path::PathBuf, u64)> {
+fn helper_orphans_in(dir: &std::path::Path, stem: &str) -> Vec<(PathBuf, u64)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -649,6 +751,34 @@ fn skip_selected_update(target: &str, current: &str, explicit: bool, force: bool
         || (!force && target == current))
 }
 
+/// A completed update. Keeps the download directory alive so work staged from the
+/// verified archive (the Windows shim) can be used after the binary is replaced.
+struct Updated {
+    version: String,
+    #[cfg(windows)]
+    staged_shim: Result<Option<PathBuf>>,
+    _dir: tempfile::TempDir,
+}
+
+/// Extract `mise-shim.exe` from an already verified release archive.
+#[cfg(windows)]
+fn extract_update_shim(archive: &Path, dest: &Path) -> Result<Option<PathBuf>> {
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    let mut entry = match archive.by_name("mise/bin/mise-shim.exe") {
+        Ok(entry) => entry,
+        Err(_) => {
+            warn!("mise-shim.exe not found in release archive, skipping");
+            return Ok(None);
+        }
+    };
+    eyre::ensure!(
+        entry.is_file() && !entry.is_symlink(),
+        "release mise-shim.exe is not a regular file"
+    );
+    std::io::copy(&mut entry, &mut std::fs::File::create(dest)?)?;
+    Ok(Some(dest.to_path_buf()))
+}
+
 impl SelfUpdate {
     pub(crate) async fn run(self) -> Result<()> {
         let enforce_age = self.version.is_none();
@@ -671,9 +801,10 @@ impl SelfUpdate {
         sweep_helper_orphans();
         #[cfg(windows)]
         Self::ensure_temp_dir_can_replace_binary()?;
-        let version = self.do_update(enforce_age).await?;
+        let updated = self.do_update(enforce_age).await?;
 
-        if let Some(version) = version {
+        if let Some(updated) = updated {
+            let version = updated.version.clone();
             let styled_version = style(&version).bright().yellow();
             miseprintln!("Updated mise to {styled_version}");
             // On Windows, "exe"/"hardlink" shims are copies of mise-shim.exe and
@@ -683,7 +814,7 @@ impl SelfUpdate {
             // in the `.version` marker, masking the staleness from future
             // (non-forced) reshims. Best-effort. See discussion #10022.
             #[cfg(windows)]
-            match Self::update_mise_shim(&SelfUpdateSource::current(), &version).await {
+            match Self::install_staged_shim(updated.staged_shim) {
                 Ok(()) => {
                     if let Err(e) = Self::reshim_after_update().await {
                         warn!("Failed to reshim after self-update: {e}");
@@ -786,7 +917,7 @@ impl SelfUpdate {
         }
     }
 
-    async fn do_update(&self, enforce_age: bool) -> Result<Option<String>> {
+    async fn do_update(&self, enforce_age: bool) -> Result<Option<Updated>> {
         let settings = Settings::get();
         let source = SelfUpdateSource::from_settings(&settings);
         source.validate()?;
@@ -846,27 +977,42 @@ impl SelfUpdate {
             .join(if cfg!(windows) { "mise.exe" } else { "mise" });
         let new_binary = binary.clone();
         let selected_version = version.clone();
+        #[cfg(windows)]
+        let shim_path = dir.path().join("mise-shim.exe");
         // Verification and archive I/O are blocking; no unverified contents are
         // extracted, and the running executable is untouched on any failure.
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(manifest) = manifest {
-                packslip::verify(&manifest, &selected_version, &archive_path, before)?;
-            }
-            stage_update_binary(
-                &archive_path,
-                &new_binary,
-                &[*include_bytes!("../../zipsign.pub")],
-            )?;
-            #[cfg(target_os = "macos")]
-            Self::verify_macos_signature(&new_binary)?;
+        let staged_shim =
+            tokio::task::spawn_blocking(move || -> Result<Result<Option<PathBuf>>> {
+                if let Some(manifest) = manifest {
+                    packslip::verify(&manifest, &selected_version, &archive_path, before)?;
+                }
+                stage_update_binary(
+                    &archive_path,
+                    &new_binary,
+                    &[*include_bytes!("../../zipsign.pub")],
+                )?;
+                #[cfg(target_os = "macos")]
+                Self::verify_macos_signature(&new_binary)?;
+                // Staged from the archive just verified, so it is downloaded once.
+                #[cfg(windows)]
+                let staged_shim = extract_update_shim(&archive_path, &shim_path);
+                #[cfg(windows)]
+                replace_running_binary(&new_binary)?;
+                #[cfg(not(windows))]
+                self_replace::self_replace(&new_binary)?;
+                #[cfg(not(windows))]
+                let staged_shim = Ok(None);
+                Ok(staged_shim)
+            })
+            .await??;
+        #[cfg(not(windows))]
+        drop(staged_shim);
+        Ok(Some(Updated {
+            version,
             #[cfg(windows)]
-            replace_running_binary(&new_binary)?;
-            #[cfg(not(windows))]
-            self_replace::self_replace(&new_binary)?;
-            Ok(())
-        })
-        .await??;
-        Ok(Some(version))
+            staged_shim,
+            _dir: dir,
+        }))
     }
 
     /// Release `v{version}` of the source repository. For mise's own releases
@@ -894,12 +1040,8 @@ impl SelfUpdate {
             .map_err(|()| eyre::eyre!("invalid release API URL"))?
             .pop_if_empty()
             .push(&tag);
-        let response = client
-            .get(url.clone())
-            .headers(Self::request_headers(source, url.as_str())?)
-            .send()
-            .await?
-            .error_for_status()?;
+        let headers = Self::request_headers(source, url.as_str())?;
+        let response = Self::get_checked(client, url.as_str(), headers).await?;
         let body = Self::read_body_limited(response, MAX_RELEASE_BYTES, "release").await?;
         serde_json::from_slice(&body)
             .map_err(|err| eyre::eyre!("error decoding release {tag} from {url}: {err}"))
@@ -938,14 +1080,28 @@ impl SelfUpdate {
         debug!("GET {url}");
         let mut headers = Self::request_headers(source, url)?;
         headers.insert(reqwest::header::ACCEPT, "application/octet-stream".parse()?);
-        let response = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await?
-            .error_for_status()?;
+        let response = Self::get_checked(client, url, headers).await?;
         let bytes = Self::read_body_limited(response, MAX_PACKSLIP_BYTES, "packslip").await?;
         Ok(String::from_utf8(bytes)?)
+    }
+
+    /// Sends a GET and fails on an error status, retrying transient failures.
+    /// reqwest's `error_for_status` lets a status outside 100–599 through, so
+    /// the `618 jwt:expired` that GitHub's release CDN sometimes answers with
+    /// would be read as the release, packslip or archive. `check_status`
+    /// rejects it, and a fresh request gets a fresh redirect.
+    async fn get_checked(
+        client: &reqwest::Client,
+        url: &str,
+        headers: reqwest::header::HeaderMap,
+    ) -> Result<reqwest::Response> {
+        let parsed = url::Url::parse(url)?;
+        crate::http::retry_async("GET", &parsed, || async {
+            let response = client.get(url).headers(headers.clone()).send().await?;
+            crate::http::check_status(&response)?;
+            Ok(response)
+        })
+        .await
     }
 
     /// Buffers a body that must stay small. The release host decides how much
@@ -1001,12 +1157,7 @@ impl SelfUpdate {
         debug!("GET {url}");
         let mut headers = Self::request_headers(source, url)?;
         headers.insert(reqwest::header::ACCEPT, "application/octet-stream".parse()?);
-        let mut response = client
-            .get(url)
-            .headers(headers)
-            .send()
-            .await?
-            .error_for_status()?;
+        let mut response = Self::get_checked(client, url, headers).await?;
         let progress =
             crate::ui::multi_progress_report::MultiProgressReport::get().add("self-update");
         progress.set_message("downloading release".into());
@@ -1072,54 +1223,12 @@ impl SelfUpdate {
         Ok(())
     }
 
+    /// Put the shim staged from the verified release archive beside the real mise.exe.
     #[cfg(windows)]
-    async fn update_mise_shim(source: &SelfUpdateSource, version: &str) -> Result<()> {
-        use std::io::Read;
-
-        source.validate()?;
-        let version = version.strip_prefix('v').unwrap_or(version);
-        let archive_name = format!("mise-v{version}-{}-{}.zip", *OS, *ARCH);
-        let client = Self::http_client()?;
-        let release = Self::fetch_release(&client, source, version).await?;
-        let asset = release
-            .assets
-            .iter()
-            .find(|asset| asset.name == archive_name)
-            .ok_or_else(|| {
-                color_eyre::eyre::eyre!(
-                    "release v{version} for {} has no asset named {archive_name}",
-                    source.repository
-                )
-            })?;
-        // Every redirect is governed by the downgrade-rejecting self-update client.
-        let url = source.asset_url(asset).to_string();
-        debug!("Downloading mise-shim.exe from {url}");
-
-        let temp_dir = tempfile::tempdir()?;
-        // Use the real archive name so zipsign context matches the release signature
-        let zip_path = temp_dir.path().join(&archive_name);
-        Self::download_archive(&client, source, &url, &zip_path).await?;
-
-        let manifest = Self::release_packslip(&client, source, &release, version).await?;
-        if let Some(manifest) = manifest {
-            // The main executable already enforced age for this exact release.
-            crate::file::run_blocking(|| packslip::verify(&manifest, version, &zip_path, None))?;
-        }
-
-        // Verify the archive signature using the same key as the main update
-        verify_update_archive(&zip_path, &[*include_bytes!("../../zipsign.pub")])?;
-
-        let file = fs::File::open(&zip_path)?;
-        let mut archive = zip::ZipArchive::new(file)?;
-
-        let mut shim_entry = match archive.by_name("mise/bin/mise-shim.exe") {
-            Ok(entry) => entry,
-            Err(_) => {
-                warn!("mise-shim.exe not found in release archive, skipping");
-                return Ok(());
-            }
+    fn install_staged_shim(staged: Result<Option<PathBuf>>) -> Result<()> {
+        let Some(staged) = staged? else {
+            return Ok(());
         };
-
         // mise-shim.exe ships beside the real mise.exe. MISE_BIN may be a link to it (winget puts
         // one in WinGet/Links), and renaming over a link beside it would replace the link with a
         // copy and leave the real mise-shim.exe stale.
@@ -1129,17 +1238,10 @@ impl SelfUpdate {
             .parent()
             .expect("MISE_BIN should have a parent directory")
             .join("mise-shim.exe");
-
-        // Write to a temp file first, then rename for atomic replacement
-        let mut buf = Vec::new();
-        shim_entry.read_to_end(&mut buf)?;
-        let temp_shim = temp_dir.path().join("mise-shim.exe");
-        fs::write(&temp_shim, &buf)?;
-        if fs::rename(&temp_shim, &dest).is_err() {
+        if fs::rename(&staged, &dest).is_err() {
             // Fallback for cross-filesystem moves
-            fs::copy(&temp_shim, &dest)?;
+            fs::copy(&staged, &dest)?;
         }
-
         debug!("Updated mise-shim.exe at {}", dest.display());
         Ok(())
     }
@@ -1257,6 +1359,12 @@ mod release_asset_tests {
             ),
             ("macos", "x64", "x86_64-apple-darwin", "macos-x64.tar.gz"),
             (
+                "freebsd",
+                "x64",
+                "x86_64-unknown-freebsd",
+                "freebsd-x64.tar.gz",
+            ),
+            (
                 "windows",
                 "arm64",
                 "aarch64-pc-windows-msvc",
@@ -1332,7 +1440,7 @@ mod archive_tests {
     use super::*;
     use std::io::{Cursor, Write};
 
-    fn signed_archive(dir: &Path, zip: bool) -> (std::path::PathBuf, [u8; 32]) {
+    fn signed_archive(dir: &Path, zip: bool) -> (PathBuf, [u8; 32]) {
         let key = zipsign_api::SigningKey::from_bytes(&[7; 32]);
         let public_key = key.verifying_key().to_bytes();
         let path = dir.join(if zip {
@@ -1503,6 +1611,41 @@ mod archive_tests {
         for mock in mocks {
             mock.assert_async().await;
         }
+    }
+
+    #[tokio::test]
+    async fn self_update_requests_retry_a_nonstandard_status() {
+        let mut server = mockito::Server::new_async().await;
+        // GitHub's release CDN answers a lapsed signed redirect with 618.
+        let expired = server
+            .mock("GET", "/packslip.sigstore.json")
+            .with_status(618)
+            .with_body("jwt:expired")
+            .expect(1)
+            .create_async()
+            .await;
+        // mockito answers with the first mock still owed a hit, so the
+        // retry gets this one.
+        let bundle = server
+            .mock("GET", "/packslip.sigstore.json")
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let client = SelfUpdate::http_client_builder()
+            .https_only(false)
+            .build()
+            .unwrap();
+        let url = format!("{}/packslip.sigstore.json", server.url());
+        let response = SelfUpdate::get_checked(&client, &url, Default::default())
+            .await
+            .unwrap();
+        let body = SelfUpdate::read_body_limited(response, 1024, "packslip")
+            .await
+            .unwrap();
+        assert_eq!(body, b"{}");
+        bundle.assert_async().await;
+        expired.assert_async().await;
     }
 
     #[tokio::test]

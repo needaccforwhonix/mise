@@ -21,8 +21,45 @@ use crate::toolset::{ToolRequest, ToolRequestSet, ToolSource, Toolset, ToolsetBu
 
 pub async fn config_for_root(config: &Arc<Config>, root: &Path) -> Result<Arc<Config>> {
     let (paths, idiomatic) = crate::config::load_config_hierarchy_from_dir(root).await?;
+    ensure_foreign_root_trusted(config, root, &paths)?;
     let files = crate::config::load_config_files_from_paths(&paths, &idiomatic).await?;
     Ok(config.with_config_files(files))
+}
+
+/// A root can be one a `project =` reference named, inside this project's
+/// directory or outside it. The commands that load it trust their own config
+/// implicitly, and loading the other project's files through that branch
+/// would trust them too, with no prompt. Every file of its hierarchy that is
+/// not already part of this project's loaded config has to be trusted
+/// beforehand: `.tool-versions` and idiomatic version files as much as
+/// `mise.toml`, since each can carry a template or a `path:` version. Being
+/// below this project's directory does not count: this project never loaded
+/// those files, and trust is given per config root, not per directory tree.
+fn ensure_foreign_root_trusted(config: &Config, root: &Path, paths: &[PathBuf]) -> Result<()> {
+    use crate::config::config_file::{config_trust_root, is_path_trusted};
+    use crate::config::{Settings, SettingsExt};
+    if Settings::safe_mode() {
+        return Ok(());
+    }
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root = canonical(root);
+    let active: std::collections::HashSet<PathBuf> =
+        config.config_files.keys().map(|p| canonical(p)).collect();
+    for path in paths {
+        if crate::config::is_global_config(path)
+            || active.contains(&canonical(path))
+            || is_path_trusted(path)
+        {
+            continue;
+        }
+        bail!(
+            "daemons in {} need {}, which is not trusted; run `mise trust {}` after reviewing it",
+            mise_util::file::display_path(&root),
+            mise_util::file::display_path(path),
+            config_trust_root(path).display()
+        );
+    }
+    Ok(())
 }
 
 /// Build the daemon toolset without installing anything.
@@ -369,6 +406,14 @@ impl DaemonSetExt for DaemonSet {
                     )
                 })
             })
+            .chain(self.references.values().flat_map(|reference| {
+                reference.exports.iter().map(|(k, v)| {
+                    (
+                        EnvDirective::Val(k.clone(), v.clone(), Default::default()),
+                        reference.source.clone(),
+                    )
+                })
+            }))
             .collect()
     }
 
@@ -381,19 +426,47 @@ impl DaemonSetExt for DaemonSet {
         if self.daemons.values().all(|d| d.task.is_none()) {
             return Ok(());
         }
-        let all_tasks = config.tasks().await?;
-        let tasks = crate::task::build_task_ref_map(all_tasks.iter());
         for daemon in self.daemons.values() {
             let Some(task) = &daemon.task else {
                 continue;
             };
-            // Resolve like `mise run`, so a file task matches without its extension.
-            if tasks.get_matching(task)?.is_empty() {
+            let dir = match daemon.table.get("dir").and_then(toml::Value::as_str) {
+                Some(dir) => daemon.root.join(dir),
+                None => daemon.root.clone(),
+            };
+            if !task_exists(config, &dir, task).await? {
                 bail!("daemon {} runs unknown task {task:?}", daemon.name);
             }
         }
         Ok(())
     }
+}
+
+/// Whether `mise run <task>` started in `dir`, which is how a task daemon runs, finds a task.
+async fn task_exists(config: &Arc<Config>, dir: &Path, task: &str) -> Result<bool> {
+    // In a monorepo, a bare or `:task` name belongs to the project it is run from.
+    let name = crate::task::expand_colon_task_syntax_in(task, config, Some(dir))?;
+    // A `//path:task` name can be in a project outside the current directory, whose
+    // tasks are only loaded when asked for.
+    let ctx = name
+        .starts_with("//")
+        .then(|| crate::task::TaskLoadContext::from_pattern(&name));
+    let all_tasks = config.tasks_with_context(ctx.as_ref()).await?;
+    let tasks = crate::task::build_task_ref_map(all_tasks.iter());
+    // Match like `mise run`, so a file task matches without its extension.
+    if !tasks.get_matching(&name)?.is_empty() {
+        return Ok(true);
+    }
+    if name == task || task.starts_with(':') {
+        return Ok(false);
+    }
+    // A bare name with no match in the project can still be a global task. Leave other
+    // projects' tasks out, or `a:b` would be found as task `b` of project `//a`, which
+    // is loaded here only if the current directory happens to be in it.
+    let unscoped = crate::task::build_task_ref_map(
+        all_tasks.iter().filter(|(name, _)| !name.starts_with("//")),
+    );
+    Ok(!unscoped.get_matching(task)?.is_empty())
 }
 
 /// A loaded config file, seen through the narrow interface the daemon modules use.

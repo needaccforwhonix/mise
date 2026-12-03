@@ -367,11 +367,15 @@ impl TasksValidate {
                 .iter()
                 .chain(task.depends_post.iter())
                 .chain(task.wait_for.iter())
-                .filter(|dep| !dep.optional && !dep.task.contains(['*', '?']))
+                .filter(|dep| {
+                    !dep.optional && !dep.task.is_empty() && !dep.task.contains(['*', '?'])
+                })
                 .map(|dep| dep.task.as_str());
             let run_references = task.run().iter().flat_map(|entry| {
                 let names = match entry {
-                    crate::task::RunEntry::Script(_) => &[][..],
+                    crate::task::RunEntry::Script(_) | crate::task::RunEntry::Parallel { .. } => {
+                        &[][..]
+                    }
                     crate::task::RunEntry::SingleTask { task, .. } => std::slice::from_ref(task),
                     crate::task::RunEntry::TaskGroup { tasks } => tasks.as_slice(),
                 };
@@ -553,6 +557,10 @@ impl TasksValidate {
                 continue;
             }
             let dep_name = &dep.task;
+            // A tag selects at run time, like a wildcard
+            if dep_name.is_empty() {
+                continue;
+            }
             // Skip pattern wildcards for now (they're resolved at runtime)
             if dep_name.contains('*') || dep_name.contains('?') {
                 continue;
@@ -857,6 +865,17 @@ impl TasksValidate {
                             severity: Severity::Warning,
                             category: "empty-script".to_string(),
                             message: "Task contains empty script entry".to_string(),
+                            details: None,
+                        });
+                    }
+                }
+                crate::task::RunEntry::Parallel { parallel } => {
+                    if parallel.is_empty() || parallel.iter().any(|s| s.trim().is_empty()) {
+                        issues.push(ValidationIssue {
+                            task: task.name.clone(),
+                            severity: Severity::Warning,
+                            category: "empty-script".to_string(),
+                            message: "Task contains an empty parallel script entry".to_string(),
                             details: None,
                         });
                     }

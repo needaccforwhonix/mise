@@ -272,7 +272,7 @@ disables units with `wanted_by = []`, then restarts each unit with
 | `exec_start_post`   | `ExecStartPost`    | List; one line per entry, in order           |
 | `exec_stop`         | `ExecStop`         |                                              |
 | `exec_stop_post`    | `ExecStopPost`     | List; one line per entry, in order           |
-| `type`              | `Type`             | Such as `"oneshot"`                          |
+| `type`              | `Type`             | A service type, listed below                 |
 | `remain_after_exit` | `RemainAfterExit`  |                                              |
 | `timeout_start_sec` | `TimeoutStartSec`  |                                              |
 | `timeout_stop_sec`  | `TimeoutStopSec`   |                                              |
@@ -293,6 +293,21 @@ and systemd's command prefixes stay in front of the path, so
 `exec_start_pre = ["-~/bin/check"]` runs an optional check from your home
 directory.
 
+`type` is one of systemd's service types: `"simple"`, `"exec"`, `"forking"`,
+`"oneshot"`, `"dbus"`, `"notify"`, `"notify-reload"` or `"idle"`. mise writes
+the value to the unit unchanged, and
+[systemd.service(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#Type=)
+describes what each one means. Without `type`, systemd uses `simple`.
+
+A `"dbus"` service also needs systemd's `BusName=`, which has no key here, and
+systemd refuses to load the unit without it. Set it in a drop-in, such as
+`~/.config/systemd/user/dev.mise.<name>.service.d/bus-name.conf`:
+
+```ini
+[Service]
+BusName=com.example.MyService
+```
+
 `[Timer]` keys; setting any of them makes the entry a timer:
 
 | Key                    | systemd key          | Notes                                       |
@@ -308,19 +323,24 @@ directory.
 
 `[Install]` and mise keys:
 
-| Key         | Effect                                                                                                                             |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `wanted_by` | `WantedBy`; defaults to `["default.target"]` for services and `["timers.target"]` for timers. `[]` writes the unit and disables it |
-| `start`     | Defaults to `true`, which restarts the unit after apply; `false` stops it                                                          |
-| `state`     | `"present"` (the default) or `"absent"`, which removes the unit; see [Remove a unit](#remove-a-unit)                               |
+| Key            | Effect                                                                                                                                                         |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wanted_by`    | `WantedBy`; defaults to `["default.target"]` for services and `["timers.target"]` for timers. `[]` writes the unit and disables it                             |
+| `start`        | Defaults to `true`, which restarts the unit after apply; `false` stops it                                                                                      |
+| `restart_when` | A check that must pass before mise restarts or stops the active unit; services only. See [Restart only when it is safe](/bootstrap/services.html#restart-when) |
+| `state`        | `"present"` (the default) or `"absent"`, which removes the unit; see [Remove a unit](#remove-a-unit)                                                           |
 
 Unit names may contain letters, numbers, `.`, `_`, `-`, and `@`.
 
 ## On macOS and Windows
 
 The section is ignored on other platforms, so one config can serve several
-machines. `status` lists each unit as skipped, `apply` does nothing, and the
-full `mise bootstrap` notes the skipped units in its follow-up summary.
+machines. `status` lists each unit as skipped, and `apply` and the full
+`mise bootstrap` do nothing with it.
+
+On Linux, if systemd cannot be used (no `systemctl`, no user manager, or a run
+through `sudo`), `mise bootstrap` notes the skipped units in its follow-up
+summary.
 
 ## Troubleshooting
 

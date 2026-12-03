@@ -3,12 +3,12 @@ use std::path::{Path, PathBuf};
 use crate::config::Settings;
 use crate::env::PATH_KEY;
 use crate::file;
-use crate::file::{canonicalize_or_self, touch_dir};
+use crate::file::{canonicalize_or_self, canonicalize_path_entry_or_self, touch_dir};
 use crate::shell::{
     ActivateOptions, ActivatePrelude, EXAMPLE_SHELL, Shell, ShellType, require_shell,
 };
 use crate::toolset::env_cache::CachedEnv;
-use crate::{dirs, env};
+use crate::{dirs, env, hook_env};
 use eyre::Result;
 
 /// Print the script to activate mise in an interactive shell
@@ -196,6 +196,12 @@ impl Activate {
         }
         flags.extend(forwarded_logging_flags(&env::ARGS.read().unwrap()));
         if let Some(prepend_path) = self.prepend_path(exe_dir) {
+            // Remember that this entry is ours so `mise deactivate` can remove
+            // it. A later re-activation finds it on PATH and keeps the record.
+            prelude.push(ActivatePrelude::Set(
+                hook_env::ACTIVATE_DIR_KEY.to_string(),
+                exe_dir.to_string_lossy().to_string(),
+            ));
             prelude.push(prepend_path);
         }
 
@@ -335,7 +341,7 @@ fn is_dir_in_path(dir: &Path) -> bool {
     env::PATH
         .clone()
         .into_iter()
-        .any(|p| canonicalize_or_self(&p) == dir)
+        .any(|p| canonicalize_path_entry_or_self(&p) == dir)
 }
 
 fn should_prepend_shims(paths: &[PathBuf], dir: &Path, path_changed_before: bool) -> bool {
@@ -346,7 +352,7 @@ fn is_dir_first_in_paths(paths: &[PathBuf], dir: &Path) -> bool {
     let dir = canonicalize_or_self(dir);
     paths
         .first()
-        .is_some_and(|p| canonicalize_or_self(p) == dir)
+        .is_some_and(|p| canonicalize_path_entry_or_self(p) == dir)
 }
 
 fn are_dirs_first_in_paths(paths: &[PathBuf], dirs: &[&Path]) -> bool {
@@ -354,7 +360,7 @@ fn are_dirs_first_in_paths(paths: &[PathBuf], dirs: &[&Path]) -> bool {
         && paths
             .iter()
             .zip(dirs)
-            .all(|(path, dir)| canonicalize_or_self(path) == canonicalize_or_self(dir))
+            .all(|(path, dir)| canonicalize_path_entry_or_self(path) == canonicalize_or_self(dir))
 }
 
 fn is_dir_not_in_nix(dir: &Path) -> bool {

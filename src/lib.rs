@@ -32,6 +32,7 @@ mod inline_command;
 pub mod agecrypt;
 pub mod aqua;
 pub mod args;
+pub mod audit;
 pub mod backend;
 pub mod build_time;
 pub mod cache;
@@ -74,7 +75,6 @@ pub mod migrate;
 pub mod minisign;
 pub mod oci;
 pub mod packslip;
-mod packslip_exclude;
 mod packslip_forge;
 pub mod packslip_pins;
 mod packslip_requirements;
@@ -96,6 +96,7 @@ pub mod semver;
 pub mod shell;
 pub mod shims;
 mod shorthands;
+pub mod skills;
 mod sops;
 mod sysconfig;
 pub mod system;
@@ -152,6 +153,7 @@ pub fn register_util_hooks() {
             .to_string(),
     );
     mise_ui::set_interrupt_hook(vfox::cancel_http_requests);
+    vfox::set_http_timeout(|| config::Settings::get().http_timeout());
     mise_ui::progress_report::set_longest_plugin_name(|| {
         backend::list()
             .into_iter()

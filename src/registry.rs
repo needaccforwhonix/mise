@@ -3,7 +3,7 @@ use crate::backend::backend_type::BackendType;
 use crate::backend::options::VersionOrder;
 use crate::config::{Settings, SettingsExt};
 use crate::http::HTTP;
-use crate::toolset::{RawBackendOptions, ToolVersionOptions};
+use crate::toolset::{RawBackendOptions, ToolVersion, ToolVersionOptions};
 use crate::ui::multi_progress_report::MultiProgressReport;
 use crate::{dirs, file};
 use eyre::{Context, Result, bail, ensure};
@@ -177,23 +177,52 @@ pub struct RegistryBackend {
     /// publish them. `github:` and `aqua:` backends only; for `aqua:` the
     /// recipe must also declare the attestations. Only the one version being installed is compared, never
     /// a version list, so unlike `min_version` any `version_order` works: a
-    /// version that isn't semver is simply not required.
+    /// version that is neither semver nor a list of numbers is not required.
     pub attestations_since: Option<&'static str>,
     pub options: &'static [(&'static str, &'static str)],
 }
 
+/// `parts`, each a string of ASCII digits, padded with `0` to `len` and keyed
+/// so that comparing keys compares the numbers, however many digits they have.
+fn padded_numbers<'a>(parts: &[&'a str], len: usize) -> Vec<(usize, &'a str)> {
+    (0..len)
+        .map(|i| {
+            let digits = parts.get(i).copied().unwrap_or("0").trim_start_matches('0');
+            (digits.len(), digits)
+        })
+        .collect()
+}
+
 impl RegistryBackend {
     /// Whether the concrete, installed `version` must carry GitHub artifact
-    /// attestations. Anything that is not a semantic version (a ref, a
-    /// channel, a build the registry can't place) is not required: the
-    /// boundary never orders opaque versions.
+    /// attestations. A semantic version is compared with the boundary, and
+    /// so is a version made only of dot-separated numbers (`0.72`,
+    /// `2.50.0.1`), a missing number counting as 0. Anything else (a ref, a
+    /// channel, a pre-release the boundary can't place) is not required:
+    /// the boundary never orders opaque versions.
     fn requires_github_attestations(&self, version: &str) -> bool {
         let Some(since) = self.attestations_since else {
             return false;
         };
         let since = semver::Version::parse(since).expect("validated registry attestations_since");
         let version = version.trim_start_matches(['v', 'V']);
-        semver::Version::parse(version).is_ok_and(|v| !v.cmp_precedence(&since).is_lt())
+        if let Ok(version) = semver::Version::parse(version) {
+            return !version.cmp_precedence(&since).is_lt();
+        }
+        let parts: Vec<&str> = version.split('.').collect();
+        if !parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        // A pre-release boundary sorts before its release, and a list of
+        // numbers equal to that release is required either way, so only the
+        // three numbers of the boundary matter.
+        let since = [since.major, since.minor, since.patch].map(|n| n.to_string());
+        let since: Vec<&str> = since.iter().map(String::as_str).collect();
+        let len = parts.len().max(since.len());
+        padded_numbers(&parts, len) >= padded_numbers(&since, len)
     }
 
     /// Whether this entry's version range shares any version with `other`'s.
@@ -636,10 +665,16 @@ fn parse_registry_idiomatic_file(value: &toml::Value) -> Result<RegistryIdiomati
     }
 }
 
+/// A backend as the baked registry stores it: build.rs writes `pipx:` as
+/// `pypi:`, the name registry filtering looks for.
+fn registry_backend_full(full: &str) -> &'static str {
+    leak_string(crate::backend::canonical_backend_full(full).into_owned())
+}
+
 fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
     match value {
         toml::Value::String(full) => Ok(RegistryBackend {
-            full: leak_string(full.clone()),
+            full: registry_backend_full(full),
             platforms: &[],
             min_version: None,
             max_version: None,
@@ -707,7 +742,7 @@ fn parse_registry_backend(value: &toml::Value) -> Result<RegistryBackend> {
                 .transpose()?
                 .unwrap_or_default();
             Ok(RegistryBackend {
-                full: leak_string(full.to_string()),
+                full: registry_backend_full(full),
                 platforms: leak_vec(platforms),
                 min_version,
                 max_version,
@@ -773,21 +808,7 @@ static ENV_BACKENDS: Lazy<Mutex<HashMap<String, &'static str>>> =
 /// Whether any tool's backends may come from a MISE_BACKENDS_* override. When
 /// none can, a caller walking the whole registry can skip the per-tool check.
 pub(crate) fn has_backend_overrides() -> bool {
-    !ENV_BACKENDS.lock().unwrap().is_empty()
-        || crate::env::vars_safe().any(|(key, _)| is_backend_override_key(&key))
-}
-
-/// Whether `key` names a MISE_BACKENDS_* override. Windows variable names are
-/// case-insensitive, so `mise_backends_node` counts there as it does for
-/// `env::var`.
-fn is_backend_override_key(key: &str) -> bool {
-    const PREFIX: &str = "MISE_BACKENDS_";
-    if cfg!(windows) {
-        key.get(..PREFIX.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
-    } else {
-        key.starts_with(PREFIX)
-    }
+    !ENV_BACKENDS.lock().unwrap().is_empty() || crate::env::backend_override_vars_set()
 }
 
 impl RegistryTool {
@@ -832,7 +853,9 @@ impl RegistryTool {
         }
 
         // Check environment variable
-        if let Ok(env_value) = env::var(&env_key) {
+        if crate::env::backend_override_vars_set()
+            && let Ok(env_value) = env::var(&env_key)
+        {
             // Store in cache with 'static lifetime
             let leaked = Box::leak(env_value.into_boxed_str());
             let mut cache = ENV_BACKENDS.lock().unwrap();
@@ -877,9 +900,7 @@ impl RegistryTool {
                 .map(|b| b.to_string())
                 .collect::<HashSet<_>>();
             time!("disable_backends");
-            for backend in &Settings::get().disable_backends {
-                backend_types.remove(backend);
-            }
+            backend_types.retain(|backend| crate::backend::is_backend_name_allowed(backend));
             time!("disable_backends");
             if cfg!(windows) {
                 backend_types.remove("asdf");
@@ -1001,6 +1022,8 @@ impl RegistryTool {
     /// when none is for this platform.
     fn entries_for(&self, full: &str) -> Vec<&'static RegistryBackend> {
         let settings = Settings::get();
+        // the registry stores `pipx:` as `pypi:`, so a `pipx:` request finds its entry too
+        let full = crate::backend::canonical_backend_full(full);
         let entries: Vec<_> = self.backends.iter().filter(|rb| rb.full == full).collect();
         let here: Vec<_> = entries
             .iter()
@@ -1201,14 +1224,20 @@ pub(crate) fn platforms_disjoint<S: AsRef<str>>(a: &[S], b: &[S]) -> bool {
 /// emulation. Without it the registry drops a backend here, before aqua is ever
 /// asked whether it supports the platform, and aqua would have said yes.
 fn backend_matches_platform(platforms: &[&str], settings: &Settings) -> bool {
+    if platforms.is_empty() {
+        return true;
+    }
     let os = settings.os();
     let arch = settings.arch();
-    let platform = format!("{os}-{arch}");
 
-    platforms.is_empty()
-        || platforms.contains(&os)
+    platforms.contains(&os)
         || platforms.contains(&arch)
-        || platforms.contains(&platform.as_str())
+        // `{os}-{arch}`, compared without building the string.
+        || platforms.iter().any(|p| {
+            p.strip_prefix(os)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|rest| rest == arch)
+        })
         || (os == "windows"
             && arch == "arm64"
             && (platforms.contains(&"x64") || platforms.contains(&"windows-x64")))
@@ -1247,6 +1276,16 @@ pub(crate) fn requires_github_attestations(full: &str, version: &str) -> bool {
         })
 }
 
+/// Whether installing `tv` from `full` must carry GitHub artifact attestations.
+/// The requested version counts as well as the resolved one: the release
+/// metadata that resolves a request comes from the forge, or from a mirror
+/// `url_replacements` names, and a renamed or unplaceable answer must not drop
+/// a requirement the request itself meets.
+pub(crate) fn tool_version_requires_github_attestations(full: &str, tv: &ToolVersion) -> bool {
+    requires_github_attestations(full, &tv.version)
+        || requires_github_attestations(full, &tv.request.version())
+}
+
 pub(crate) fn shorts_for_full(full: &str) -> &'static Vec<&'static str> {
     static EMPTY: Vec<&'static str> = vec![];
     static FULL_TO_SHORT: Lazy<HashMap<&'static str, Vec<&'static str>>> = Lazy::new(|| {
@@ -1259,6 +1298,23 @@ pub(crate) fn shorts_for_full(full: &str) -> &'static Vec<&'static str> {
         map
     });
     FULL_TO_SHORT.get(full).unwrap_or(&EMPTY)
+}
+
+/// The remote of a registry asdf or vfox plugin that mise trusts. An asdf
+/// plugin counts only when jdx or mise-plugins hosts it: the baked registry
+/// lists no other, but a floating registry cache written by an older registry
+/// still can, and a third-party account can be renamed and its name claimed.
+fn trusted_registry_plugin_remote(full: &str) -> Option<String> {
+    if !full.starts_with("asdf:") && !full.starts_with("vfox:") {
+        return None;
+    }
+    let remote = normalize_remote(&full_to_url(full)).ok()?;
+    (!full.starts_with("asdf:") || is_first_party_remote(&remote)).then_some(remote)
+}
+
+fn is_first_party_remote(normalized_remote: &str) -> bool {
+    normalized_remote.starts_with("github.com/jdx/")
+        || normalized_remote.starts_with("github.com/mise-plugins/")
 }
 
 pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
@@ -1274,8 +1330,7 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
             REGISTRY
                 .values()
                 .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
-                .filter(|full| full.starts_with("asdf:") || full.starts_with("vfox:"))
-                .filter_map(|full| normalize_remote(&full_to_url(full)).ok())
+                .filter_map(trusted_registry_plugin_remote)
                 .collect()
         });
         &*REMOTES
@@ -1285,8 +1340,7 @@ pub(crate) fn is_trusted_plugin(name: &str, remote: &str) -> bool {
         tool.backends
             .iter()
             .map(|backend| backend.full)
-            .filter(|full| full.starts_with("asdf:") || full.starts_with("vfox:"))
-            .filter_map(|full| normalize_remote(&full_to_url(full)).ok())
+            .filter_map(trusted_registry_plugin_remote)
             .any(|official_remote| official_remote == normalized_url)
     });
 
@@ -1353,8 +1407,9 @@ pub fn tool_enabled<T: Ord>(
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, baked_registry, is_backend_override_key, registry_from_sources};
+    use super::{BTreeMap, baked_registry, registry_from_sources};
     use crate::config::Config;
+    use crate::env::is_backend_override_key;
 
     #[test]
     fn test_backend_override_key_prefix() {
@@ -1758,15 +1813,32 @@ backends = [
         for version in ["2.50.0", "v2.50.0", "V2.51.3", "3.0.0", "2.50.0+build.1"] {
             assert!(backend.requires_github_attestations(version), "{version}");
         }
-        // Earlier releases, and anything the registry can't place, are not
-        // required: opaque versions are never ordered.
+        // A release tagged with fewer or more numbers than semver is placed
+        // by its numbers, a missing one counting as 0.
+        for version in [
+            "2.50",
+            "v2.51",
+            "3",
+            "2.50.0.1",
+            "2.050.00",
+            "2024.01.15.1",
+            "99999999999999999999.0",
+        ] {
+            assert!(backend.requires_github_attestations(version), "{version}");
+        }
+        // Earlier releases, and anything that is not a list of numbers, are
+        // not required: channels and refs are never ordered.
         for version in [
             "2.49.9",
+            "2.49",
+            "2",
+            "2.49.9.9",
             "2.50.0-rc.1",
-            "2.50",
+            "2.50.",
+            "2..50",
+            "2.50-1",
             "nightly",
             "ref:main",
-            "2024.01.15.1",
             "",
         ] {
             assert!(!backend.requires_github_attestations(version), "{version}");
@@ -1896,6 +1968,32 @@ version_order = "source"
         .unwrap();
 
         assert_eq!(registry.get("jq").unwrap().bins, &["jq"]);
+    }
+
+    /// The floating registry keeps a pipx-only tool such as copier: it names
+    /// the backend `pypi:` as the baked registry does, which is the name the
+    /// backend filter knows.
+    #[test]
+    fn floating_registry_names_pipx_backends_pypi() {
+        let registry = registry_from_sources(BTreeMap::from([(
+            "copier".to_string(),
+            r#"
+backends = ["pipx:copier", { full = "pipx:copier-cli", platforms = ["linux"] }]
+version_order = "source"
+"#
+            .to_string(),
+        )]))
+        .unwrap();
+
+        let tool = registry.get("copier").unwrap();
+        let fulls: Vec<_> = tool.backends.iter().map(|b| b.full).collect();
+        assert_eq!(fulls, ["pypi:copier", "pypi:copier-cli"]);
+        // not `backends()`, which a MISE_BACKENDS_COPIER override would answer
+        assert_eq!(
+            tool.registry_backends_where(|_| true).first().copied(),
+            Some("pypi:copier")
+        );
+        assert_eq!(tool.entries_for("pipx:copier").len(), 1);
     }
 
     fn registry_archive(entries: &[(&str, &str)]) -> tempfile::NamedTempFile {
@@ -2549,19 +2647,13 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             assert!(!default_backends.is_empty());
 
             // Test with env var override
-            // SAFETY: This is safe in a test environment
-            unsafe {
-                env::set_var("MISE_BACKENDS_NODE", "test:backend");
-            }
+            crate::env::set_var("MISE_BACKENDS_NODE", "test:backend");
             let overridden_backends = tool.backends();
             assert_eq!(overridden_backends.len(), 1);
             assert_eq!(overridden_backends[0], "test:backend");
 
             // Clean up
-            // SAFETY: This is safe in a test environment
-            unsafe {
-                env::remove_var("MISE_BACKENDS_NODE");
-            }
+            crate::env::remove_var("MISE_BACKENDS_NODE");
             ENV_BACKENDS.lock().unwrap().clear();
         }
     }
@@ -2613,6 +2705,54 @@ url = "https://example.com/tool-{{ version }}.tar.gz"
             "vfox-jdx-vfox-mongod",
             "https://github.com/jdx/vfox-mongod.git"
         ));
+    }
+
+    /// The registry trusts every asdf plugin it lists, even in paranoid mode, so it
+    /// lists only plugins hosted by jdx or mise-plugins. A third-party owner can rename
+    /// their account, and whoever registers the old name then serves the plugin.
+    #[test]
+    fn test_registry_asdf_plugins_are_first_party() {
+        use super::*;
+
+        // the registry this commit ships, not a floating registry cache
+        let third_party: Vec<_> = BAKED_REGISTRY
+            .values()
+            .flat_map(|tool| tool.backends.iter().map(|backend| backend.full))
+            .filter(|full| full.starts_with("asdf:"))
+            .filter(|full| {
+                !normalize_remote(&full_to_url(full)).is_ok_and(|r| is_first_party_remote(&r))
+            })
+            .collect();
+        assert!(
+            third_party.is_empty(),
+            "registry lists third-party asdf plugins: {third_party:?}"
+        );
+    }
+
+    /// A floating registry cache can still list a third-party asdf plugin; it
+    /// is never trusted through the registry.
+    #[test]
+    fn test_registry_trusts_only_first_party_asdf_plugins() {
+        use super::*;
+
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:someone/asdf-tool"),
+            None
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:https://gitlab.com/someone/asdf-tool"),
+            None
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:jdx/mise-julia").as_deref(),
+            Some("github.com/jdx/mise-julia")
+        );
+        assert_eq!(
+            trusted_registry_plugin_remote("asdf:mise-plugins/asdf-jq").as_deref(),
+            Some("github.com/mise-plugins/asdf-jq")
+        );
+        assert!(trusted_registry_plugin_remote("vfox:someone/vfox-tool").is_some());
+        assert_eq!(trusted_registry_plugin_remote("aqua:jqlang/jq"), None);
     }
 
     #[test]

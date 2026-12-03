@@ -11,13 +11,80 @@ pub(crate) struct BootstrapApplyReport {
     /// for this phase after a successful apply or dry-run.
     pub needs_follow_up: bool,
     pub skipped_reason: Option<String>,
+    /// The follow-up item to print, when it depends on what was applied.
+    pub follow_up: Option<String>,
+}
+
+/// What [`apply_macos_host`] did.
+#[derive(Debug, Default)]
+pub(crate) struct MacosHostReport {
+    /// The `[bootstrap.settings.macos.expect]` checks that failed, and a
+    /// power setting that could not be read or set. The caller
+    /// reports it after the rest of the run, so a host that needs a hand fix
+    /// still converges everything else.
+    pub check_error: Option<eyre::Report>,
+}
+
+/// Apply `[bootstrap.settings.macos.power]` and run the
+/// `[bootstrap.settings.macos.expect]` checks. Inert off-macOS.
+pub(crate) fn apply_macos_host(
+    config: &Config,
+    dry_run: bool,
+    yes: bool,
+) -> Result<MacosHostReport> {
+    use crate::system::{expect, power};
+    let mut report = MacosHostReport::default();
+    let settings = power::requests_from_config(config)?;
+    if !settings.is_empty() {
+        if power::is_available() {
+            // a power setting mise cannot read or write is reported with the
+            // host checks, after the rest of bootstrap has converged
+            if let Err(err) = power::apply(&settings, dry_run, yes) {
+                if dry_run {
+                    warn!("power: {err}");
+                } else {
+                    report.check_error = Some(err.wrap_err("macOS power settings"));
+                }
+            }
+        } else {
+            debug!("power: skipping, {}", power::unavailable_reason());
+        }
+    }
+    let checks = expect::from_config(config)?;
+    if !checks.is_empty() {
+        if expect::is_available() {
+            // a check that cannot run is reported like a failed one, after
+            // the rest of bootstrap has converged
+            let result = expect::status(&checks).and_then(|statuses| {
+                let ok = statuses.iter().filter(|status| status.ok).count();
+                if ok > 0 {
+                    info!("host checks: {ok} passed");
+                }
+                expect::ensure(&statuses)
+            });
+            if let Err(err) = result {
+                if dry_run {
+                    warn!("{err}");
+                } else {
+                    report.check_error = Some(match report.check_error.take() {
+                        Some(power) => eyre::eyre!("{power:#}\n{err:#}"),
+                        None => err,
+                    });
+                }
+            }
+        } else {
+            debug!("host checks: skipping, {}", expect::unavailable_reason());
+        }
+    }
+    Ok(report)
 }
 
 /// Install or remove packages to match `[bootstrap.packages]`
 ///
 /// Installs each configured package that is missing or does not match its
 /// declared version, and removes packages declared `state = "absent"` on the
-/// managers that support removal (pacman, scoop, snap, and zypper). On other
+/// managers that support removal (macports, pacman, scoop, snap, zypper, and dnf
+/// when it layers packages with rpm-ostree). On other
 /// managers, an installed package declared absent is left in place with a
 /// warning; `apply` fails for it only when you pass `--manager` or name the
 /// package.
@@ -74,7 +141,8 @@ pub(crate) struct SystemInstall {
     /// Refresh package manager metadata first, where the manager supports it
     ///
     /// For example, apt runs `apt-get update` and dnf adds `--refresh`. brew,
-    /// brew-cask, flatpak, flatpak-user, macos-app, mas, and snap ignore this flag.
+    /// brew-cask, choco, flatpak, flatpak-user, macos-app, mas, and snap ignore
+    /// this flag.
     #[usage(long)]
     update: bool,
 }
@@ -129,12 +197,8 @@ pub(crate) async fn apply_defaults_with_report(
     }
     if !defaults::is_available() {
         // cross-platform config: [bootstrap.macos.defaults] is simply inert off-macOS
-        let reason = defaults::unavailable_reason();
-        debug!("defaults: skipping, {reason}");
-        return Ok(BootstrapApplyReport {
-            needs_follow_up: false,
-            skipped_reason: Some(reason),
-        });
+        debug!("defaults: skipping, {}", defaults::unavailable_reason());
+        return Ok(BootstrapApplyReport::default());
     }
     let statuses = defaults::status(&defaults).await?;
     let targets: Vec<_> = statuses
@@ -158,21 +222,36 @@ pub(crate) async fn apply_defaults_with_report(
         }
     }
     defaults::apply(&targets, dry_run).await?;
+    let hint = defaults::relaunch_hint(&targets);
     if !dry_run {
-        if print_follow_up {
-            info!(
-                "defaults: wrote {} — some apps only pick up changes after a relaunch \
-                 (e.g. `killall Dock`)",
-                list.join(", ")
-            );
-        } else {
-            info!("defaults: wrote {}", list.join(", "));
+        match hint.as_deref().filter(|_| print_follow_up) {
+            Some(hint) => info!("defaults: wrote {}; {hint}", list.join(", ")),
+            None => info!("defaults: wrote {}", list.join(", ")),
         }
     }
     Ok(BootstrapApplyReport {
-        needs_follow_up: true,
+        needs_follow_up: hint.is_some(),
         skipped_reason: None,
+        follow_up: hint,
     })
+}
+
+/// Apply `[bootstrap.settings.macos.spotlight]`. Inert off-macOS.
+pub(crate) fn apply_spotlight(config: &Config, dry_run: bool, yes: bool) -> Result<()> {
+    use crate::system::spotlight;
+    if !spotlight::is_declared(config) {
+        return Ok(());
+    }
+    // off macOS the section is skipped, so roots that disagree do not matter
+    if !spotlight::is_available() {
+        debug!("spotlight: skipping, {}", spotlight::unavailable_reason());
+        return Ok(());
+    }
+    let Some(indexing) = spotlight::indexing_from_config(config)? else {
+        return Ok(());
+    };
+    spotlight::apply(indexing, dry_run, yes)?;
+    Ok(())
 }
 
 /// Apply `[bootstrap.macos.login_items]`: add the declared apps that are not
@@ -188,12 +267,11 @@ pub(crate) async fn apply_login_items(
         return Ok(BootstrapApplyReport::default());
     }
     if !login_items::is_available() {
-        let reason = login_items::unavailable_reason();
-        debug!("login items: skipping, {reason}");
-        return Ok(BootstrapApplyReport {
-            needs_follow_up: false,
-            skipped_reason: Some(reason),
-        });
+        debug!(
+            "login items: skipping, {}",
+            login_items::unavailable_reason()
+        );
+        return Ok(BootstrapApplyReport::default());
     }
     let targets: Vec<_> = login_items::status(&request)
         .await?
@@ -218,9 +296,26 @@ pub(crate) async fn apply_login_items(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    login_items::apply(&targets, dry_run).await?;
-    if !dry_run {
+    let not_added = login_items::apply(&targets, dry_run).await?;
+    if dry_run {
+        return Ok(BootstrapApplyReport::default());
+    }
+    let list = targets
+        .iter()
+        .zip(list)
+        .filter(|(s, _)| !not_added.contains(&s.path))
+        .map(|(_, action)| action)
+        .collect::<Vec<_>>();
+    if !list.is_empty() {
         info!("login items: {}", list.join(", "));
+    }
+    for path in &not_added {
+        warn!(
+            "login items: macOS did not add {} to your Open at Login list. \
+             If your organization manages it, it is still a login item, but \
+             mise cannot see it and reports it as missing.",
+            path.display()
+        );
     }
     Ok(BootstrapApplyReport::default())
 }
@@ -251,6 +346,7 @@ pub(crate) fn apply_login_shell_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let status = login_shell::status(&request)?;
@@ -284,6 +380,7 @@ pub(crate) fn apply_login_shell_with_report(
     Ok(BootstrapApplyReport {
         needs_follow_up,
         skipped_reason: None,
+        follow_up: None,
     })
 }
 
@@ -424,6 +521,16 @@ async fn mutate_repos(
     Ok(())
 }
 
+/// The entries of `list` that were applied: those a timed-out `restart_when`
+/// check did not leave as they were. `None` when there are none.
+fn applied_list(list: Vec<String>, outcome: &system::restart_gate::Outcome) -> Option<String> {
+    let applied = list
+        .into_iter()
+        .filter(|entry| !outcome.held.contains(entry))
+        .collect::<Vec<_>>();
+    (!applied.is_empty()).then(|| applied.join(", "))
+}
+
 /// Apply `[bootstrap.macos.launchd.agents]` entries that are missing, changed,
 /// or not loaded. Inert off-macOS.
 pub(crate) async fn apply_launchd(
@@ -451,6 +558,7 @@ pub(crate) async fn apply_launchd_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let statuses = launchd::status(&agents).await?;
@@ -474,14 +582,79 @@ pub(crate) async fn apply_launchd_with_report(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    launchd::apply(&targets, dry_run).await?;
-    if !dry_run {
-        info!("launchd: installed/loaded {}", list.join(", "));
+    let outcome = launchd::apply(&targets, dry_run).await?;
+    if !dry_run && let Some(list) = applied_list(list, &outcome) {
+        info!("launchd: installed/loaded {list}");
     }
     Ok(BootstrapApplyReport {
         needs_follow_up: false,
         skipped_reason: None,
+        follow_up: None,
     })
+}
+
+/// Apply `[bootstrap.macos.launchd.daemons]` entries that are missing,
+/// changed, or not loaded, leaving those that wait for a `requires_paths`
+/// entry. Inert off-macOS. `accounts` and `allow_pending_accounts` decide
+/// whether a daemon's `user` and `group` may be ones this run creates.
+pub(crate) async fn apply_launchd_daemons_with_report(
+    daemons: Vec<system::launchd_daemons::LaunchdDaemonRequest>,
+    accounts: Option<&system::accounts::AccountRequests>,
+    allow_pending_accounts: bool,
+    dry_run: bool,
+    yes: bool,
+) -> Result<BootstrapApplyReport> {
+    use crate::system::launchd;
+    use crate::system::launchd_daemons::{self, LaunchdDaemonState};
+    if daemons.is_empty() {
+        return Ok(BootstrapApplyReport::default());
+    }
+    if !launchd::is_available() {
+        let reason = launchd::unavailable_reason();
+        debug!("launchd: skipping daemons, {reason}");
+        return Ok(BootstrapApplyReport {
+            needs_follow_up: false,
+            follow_up: None,
+            skipped_reason: Some(reason),
+        });
+    }
+    launchd_daemons::validate_principals(&daemons, accounts, allow_pending_accounts)?;
+    let statuses = launchd_daemons::status(&daemons).await?;
+    let mut loaded = 0;
+    let mut targets = vec![];
+    for status in statuses {
+        match &status.state {
+            LaunchdDaemonState::Loaded => loaded += 1,
+            LaunchdDaemonState::Waiting(path) => info!(
+                "launchd: daemon {} waits for {}",
+                status.request,
+                path.display()
+            ),
+            _ => targets.push(status),
+        }
+    }
+    if loaded > 0 {
+        info!("launchd: {loaded} daemon(s) already loaded");
+    }
+    if targets.is_empty() {
+        return Ok(BootstrapApplyReport::default());
+    }
+    let list = targets
+        .iter()
+        .map(|s| s.request.to_string())
+        .collect::<Vec<_>>();
+    if !dry_run && !yes && console::user_attended_stderr() {
+        let msg = format!("launchd: install/load daemons {}?", list.join(", "));
+        if !crate::ui::prompt::confirm(msg)?.is_yes() {
+            info!("launchd: skipped");
+            return Ok(BootstrapApplyReport::default());
+        }
+    }
+    let outcome = launchd_daemons::apply(targets, dry_run).await?;
+    if !dry_run && let Some(list) = applied_list(list, &outcome) {
+        info!("launchd: installed/loaded daemons {list}");
+    }
+    Ok(BootstrapApplyReport::default())
 }
 
 /// Apply `[bootstrap.linux.systemd.units]` entries that are missing, changed,
@@ -511,6 +684,7 @@ pub(crate) async fn apply_systemd_with_report(
         return Ok(BootstrapApplyReport {
             needs_follow_up: false,
             skipped_reason: Some(reason),
+            follow_up: None,
         });
     }
     let statuses = systemd::status(&units).await?;
@@ -534,12 +708,13 @@ pub(crate) async fn apply_systemd_with_report(
             return Ok(BootstrapApplyReport::default());
         }
     }
-    systemd::apply(&targets, dry_run).await?;
-    if !dry_run {
-        info!("systemd: applied {}", list.join(", "));
+    let outcome = systemd::apply(&targets, dry_run).await?;
+    if !dry_run && let Some(list) = applied_list(list, &outcome) {
+        info!("systemd: applied {list}");
     }
     Ok(BootstrapApplyReport {
         needs_follow_up: false,
         skipped_reason: None,
+        follow_up: None,
     })
 }

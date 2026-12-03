@@ -37,15 +37,16 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.MISE_GH_TOKEN }}
-      - uses: jdx/workflows/gpg-import@7e4ea6cf326e2b3bb4335f733381af531aaa699d # v1.2.1
+      - uses: jdx/workflows/gpg-import@5b19a61a1d7ef89cd1f66e08d3578fd78827e463 # v1.3.1
         with:
           gpg_private_key: ${{ secrets.MISE_GPG_KEY }}
           git_user_signingkey: true
           git_commit_gpgsign: true
           git_tag_gpgsign: true
       - run: mkdir -p "$HOME/bin" && echo "$HOME/bin" >> "$GITHUB_PATH"
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - run: cargo build --all-features --ignore-rust-version && cp target/debug/mise "$HOME"/bin
-      - uses: ./.github/actions/mise-tools
+      - uses: $/.github/actions/mise-tools
         with:
           cache: false
       - run: mise x -- aube install

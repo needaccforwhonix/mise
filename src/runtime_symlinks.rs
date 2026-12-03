@@ -7,51 +7,77 @@ use crate::backend::Backend;
 use crate::config::SettingsExt;
 use crate::config::{Alias, Config};
 use crate::plugins::VERSION_REGEX;
-use crate::semver::split_version_prefix;
+use crate::semver::{split_version_prefix, version_sort_key};
 use crate::toolset::{
     ConfigScope, ResolveOptions, ToolRequest, Toolset, ToolsetBuilder, install_state,
 };
-use crate::{env, file};
+use crate::{dirs, env, file};
 use eyre::{Result, WrapErr};
 use indexmap::IndexMap;
 use itertools::Itertools;
+use path_absolutize::Absolutize;
 use versions::Versioning;
 
-pub async fn rebuild_for_toolset(config: &Arc<Config>, ts: &Toolset) -> Result<()> {
-    rebuild_for_backends(config, ts, ts.list_cached_and_current_backends()).await
+/// Rebuild runtime links for the toolset. `changed` holds the paths this command
+/// installed into, removed from or was explicitly pointed at; see
+/// [`leave_alone`].
+pub async fn rebuild_for_toolset(
+    config: &Arc<Config>,
+    ts: &Toolset,
+    changed: &[PathBuf],
+) -> Result<()> {
+    rebuild_for_backends(config, ts, ts.list_cached_and_current_backends(), changed).await
 }
 
 pub(crate) async fn rebuild_for_backends(
     config: &Arc<Config>,
     ts: &Toolset,
     backends: impl IntoIterator<Item = Arc<dyn Backend>>,
+    changed: &[PathBuf],
 ) -> Result<()> {
-    let global = global_toolset(config).await;
+    let global = global_toolset(config, ConfigScope::GlobalOnly).await;
+    // A shared dir belongs to the administrator: its `global` link follows the
+    // system config alone, never the invoking user's global config.
+    let system = if env::shared_install_dirs().is_empty() {
+        None
+    } else {
+        global_toolset(config, ConfigScope::SystemOnly).await
+    };
     let rebuilds = backends.into_iter().flat_map(|backend| {
         install_dirs_for(&backend)
             .into_iter()
             .map(move |installs_dir| (backend.clone(), installs_dir))
     });
-    run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
-        rebuild_symlinks_in_dir(config, ts, global.as_ref(), &backend, &installs_dir).wrap_err_with(
-            || {
-                format!(
-                    "failed to rebuild runtime symlinks for {} in {}",
-                    backend.ba().short,
-                    installs_dir.display()
-                )
-            },
-        )
-    })
+    let rebuilt = run_all_rebuilds(rebuilds, |(backend, installs_dir)| {
+        let shared = !is_own_installs_dir(backend.ba(), &installs_dir);
+        if shared && leave_alone(&installs_dir, changed) {
+            return Ok(());
+        }
+        let global = if shared {
+            system.as_ref()
+        } else {
+            global.as_ref()
+        };
+        rebuild_symlinks_in_dir(config, ts, global, &backend, &installs_dir).wrap_err_with(|| {
+            format!(
+                "failed to rebuild runtime symlinks for {} in {}",
+                backend.ba().short,
+                installs_dir.display()
+            )
+        })
+    });
+    // A link may now stand where a directory was, or the other way around.
+    crate::toolset::install_state::forget_installed_checks();
+    rebuilt
 }
 
 /// The tools global and system config select, resolved against what is
 /// installed. It backs the `global` link, which names the version in use
 /// outside any project, so project config and `MISE_*_VERSION` stay out of it.
 /// `None` when it could not be built, so the links already there are kept.
-async fn global_toolset(config: &Arc<Config>) -> Option<Toolset> {
+async fn global_toolset(config: &Arc<Config>, scope: ConfigScope) -> Option<Toolset> {
     let built = ToolsetBuilder::new()
-        .with_scope(ConfigScope::GlobalOnly)
+        .with_scope(scope)
         .without_runtime_env()
         .build_unresolved(config);
     let mut global = match built {
@@ -90,11 +116,27 @@ fn run_all_rebuilds<T>(
     ))
 }
 
+/// Whether to skip a shared tool dir altogether: one this user cannot write,
+/// where this command changed nothing. What this user sees there may differ from
+/// what its owner sees (an install linking into a home only the owner can read),
+/// and that is no reason to elevate and rewrite it, or to fail the command.
+fn leave_alone(installs_dir: &Path, changed: &[PathBuf]) -> bool {
+    !writable_by_us(installs_dir) && !any_within(changed, installs_dir)
+}
+
+/// Whether one of `paths` is in `dir`. The two may spell a configured root
+/// differently (`..` is cleaned from `--system` and `--shared` destinations).
+fn any_within(paths: &[PathBuf], dir: &Path) -> bool {
+    let clean = |p: &Path| {
+        p.absolutize()
+            .map_or_else(|_| p.to_path_buf(), |p| p.into_owned())
+    };
+    let dir = clean(dir);
+    paths.iter().any(|path| clean(path).starts_with(&dir))
+}
+
 /// All install directories to consider for a backend: the backend's primary
-/// installs_path plus any shared/system dirs that contain the tool. Per-dir
-/// rebuilds are no-ops when desired state already matches actual state, so
-/// dirs we have no write access to (read-only system installs) only error
-/// out when we actually need to change something there.
+/// installs_path plus any shared/system dirs that contain the tool.
 fn install_dirs_for(backend: &Arc<dyn Backend>) -> Vec<PathBuf> {
     let ba = backend.ba();
     let mut dirs = vec![ba.installs_path().to_path_buf()];
@@ -108,6 +150,13 @@ fn install_dirs_for(backend: &Arc<dyn Backend>) -> Vec<PathBuf> {
     dirs
 }
 
+/// Whether `installs_dir` is this tool's dir in the user's own installs root.
+/// `installs_path()` cannot say: install state points a tool installed only in
+/// a shared dir at that shared dir.
+fn is_own_installs_dir(ba: &crate::args::BackendArg, installs_dir: &Path) -> bool {
+    installs_dir == dirs::INSTALLS.join(ba.tool_dir_name())
+}
+
 fn rebuild_symlinks_in_dir(
     config: &Config,
     ts: &Toolset,
@@ -115,7 +164,7 @@ fn rebuild_symlinks_in_dir(
     backend: &Arc<dyn Backend>,
     installs_dir: &Path,
 ) -> Result<()> {
-    if installs_dir == backend.ba().installs_path() {
+    if is_own_installs_dir(backend.ba(), installs_dir) {
         crate::install_layout::resolver::heal_links(backend.ba());
     }
     let concrete_installs = concrete_installs_in_dir(backend, installs_dir);
@@ -268,12 +317,39 @@ fn list_symlinks_for_dir(
     // name is the user's and stays untouched.
     let global_link = installs_dir.join(GLOBAL_LINK);
     if std::fs::symlink_metadata(&global_link).is_err() || is_runtime_symlink(&global_link) {
+        let shared = !is_own_installs_dir(backend.ba(), installs_dir);
+        // A shared dir this process can neither write nor elevate for cannot
+        // take a new target or a new link: writing would only fail the install.
+        let frozen = shared && !can_modify(installs_dir);
         let to = match global {
-            Some(global) => global
-                .list_current_versions()
-                .into_iter()
-                .filter(|(b, _)| b.ba() == backend.ba())
-                .find_map(|(_, tv)| pin_target(backend, &tv, installs_dir)),
+            _ if frozen => runtime_symlink_target(&global_link),
+            Some(global) => {
+                let selected = global
+                    .list_current_versions()
+                    .into_iter()
+                    .filter(|(b, _)| b.ba() == backend.ba())
+                    .map(|(_, tv)| tv)
+                    .collect_vec();
+                let requested = global.list_versions_by_plugin().iter().any(|(b, tvl)| {
+                    b.ba() == backend.ba() && tvl.os_supported_requests().next().is_some()
+                });
+                selected
+                    .iter()
+                    .find_map(|tv| {
+                        pin_target(backend, tv, installs_dir)
+                            .or_else(|| shared.then(|| pin_in_dir(backend, tv, installs_dir))?)
+                    })
+                    // The system config can select a version that resolves to an
+                    // install outside this shared dir, or fail to resolve at all;
+                    // the administrator's link stays then. A tool it no longer
+                    // selects loses the link, unless this user cannot write the
+                    // dir: only someone who can may take it away.
+                    .or_else(|| {
+                        (shared && (requested || !writable_by_us(installs_dir)))
+                            .then(|| runtime_symlink_target(&global_link))
+                            .flatten()
+                    })
+            }
             // Global config could not be read: keep the link as it is.
             None => runtime_symlink_target(&global_link),
         };
@@ -283,13 +359,75 @@ fn list_symlinks_for_dir(
     }
     symlinks = symlinks
         .into_iter()
-        .sorted_by_cached_key(|(k, _)| (Versioning::new(k), k.to_string()))
+        .sorted_by_cached_key(|(k, _)| (version_sort_key(k), k.to_string()))
         .collect();
     symlinks
 }
 
 /// The link name for the version global config selects.
 const GLOBAL_LINK: &str = "global";
+
+/// Whether this process can modify `dir`: it can write there, or it may
+/// elevate (`system_packages.sudo`) to do so. The privileged helper only
+/// serves the system installs dir, so other shared dirs never count.
+fn can_modify(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let settings = crate::config::Settings::get();
+        writable_by_us(dir)
+            || (settings.system_packages.sudo
+                && dir.parent() == Some(settings.system_installs_dir()))
+    }
+    #[cfg(not(unix))]
+    {
+        writable_by_us(dir)
+    }
+}
+
+/// Whether this process can modify `dir` without elevating.
+fn writable_by_us(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        !crate::system_install::needs_elevation(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        true
+    }
+}
+
+/// The `./name` link target for `tv`'s copy inside a shared `installs_dir`,
+/// even when `tv.install_path()` prefers a copy in the user's own dir.
+fn pin_in_dir(
+    backend: &Arc<dyn Backend>,
+    tv: &crate::toolset::ToolVersion,
+    installs_dir: &Path,
+) -> Option<PathBuf> {
+    let install_path = tv.install_path();
+    // An identity-layout install is one build among possibly several sharing a
+    // version name, so a name here cannot say this dir holds the same build.
+    if crate::install_layout::resolver::dir_name_of(&install_path).is_some() {
+        return None;
+    }
+    // A legacy graph install keeps a suffix `tv_pathname` omits, but the
+    // retained path names it, so try that basename first. A `path:` request names an arbitrary directory, whose basename says
+    // nothing about this dir's installs.
+    let retained = (!matches!(tv.request, ToolRequest::Path { .. }))
+        .then(|| {
+            install_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .flatten();
+    retained
+        .into_iter()
+        .chain([tv.tv_pathname()])
+        .find(|name| {
+            installs_dir.join(name).is_dir() && !is_install_incomplete(backend, installs_dir, name)
+        })
+        .map(|name| PathBuf::from(".").join(name))
+}
 
 /// The `./name` link target naming `tv`'s install inside `installs_dir`, or
 /// `None` when that install is not there or never finished.
@@ -326,7 +464,7 @@ fn installed_versions_in_dir(backend: &Arc<dyn Backend>, installs_dir: &Path) ->
         .into_iter()
         .filter(|v| !is_install_incomplete(backend, installs_dir, v))
         .filter(|v| !VERSION_REGEX.is_match(v) && !backend.is_backend_prerelease(v))
-        .sorted_by_cached_key(|v| (Versioning::new(v), v.to_string()))
+        .sorted_by_cached_key(|v| (version_sort_key(v), v.to_string()))
         .collect()
 }
 
@@ -548,11 +686,13 @@ fn missing_symlinks_in_dir(installs_dir: &Path) -> Result<Vec<PathBuf>> {
         // the stored target and check that instead. On unix this is equivalent
         // to following the symlink. (#5260)
         if let Some(target) = runtime_symlink_target(&path)
-            && !installs_dir.join(target).exists()
+            // A target this user may not look at is not known to be missing.
+            && matches!(installs_dir.join(target).try_exists(), Ok(false))
         {
             missing.push(path);
         } else if crate::install_layout::resolver::is_compat_link_shape(&path)
             && crate::install_layout::resolver::link_target(&path).is_none()
+            && !crate::install_layout::resolver::link_target_hidden(&path)
         {
             // A version link into the identity layout whose installation is gone.
             missing.push(path);
@@ -565,10 +705,26 @@ pub fn is_runtime_symlink(path: &Path) -> bool {
     runtime_symlink_target(path).is_some()
 }
 
+/// [`is_runtime_symlink`] for a directory entry whose own file type already
+/// says it is a link (a symlink or, on Windows, a junction), so its target is
+/// read once without looking at the path first.
+pub fn is_runtime_link_entry(path: &Path) -> bool {
+    std::fs::read_link(path)
+        .ok()
+        .and_then(|link| runtime_target_of(path, link))
+        .is_some()
+}
+
 /// Returns the (relative) target a runtime symlink points to, or None if
 /// `path` is not a runtime symlink.
 fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
     let link = file::resolve_symlink(path).ok().flatten()?;
+    runtime_target_of(path, link)
+}
+
+/// The runtime link `path`, read as `link`, written as `./name`; None when
+/// `link` leads somewhere other than a sibling of `path`.
+fn runtime_target_of(path: &Path, link: PathBuf) -> Option<PathBuf> {
     if link.starts_with("./") {
         return Some(link);
     }
@@ -578,8 +734,30 @@ fn runtime_symlink_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let (parent, name) = (link.parent()?, link.file_name()?);
-    (std::fs::canonicalize(parent).ok()? == std::fs::canonicalize(path.parent()?).ok()?)
-        .then(|| Path::new(".").join(name))
+    let dir = path.parent()?;
+    // mise writes a junction's target with the spelling of the directory the
+    // junction is in, so an identical spelling settles nearly every one without
+    // opening anything. Any other spelling, even one differing only in case,
+    // which a case-sensitive directory keeps apart, is settled by
+    // canonicalizing both directories.
+    let same = same_spelling(parent, dir)
+        || std::fs::canonicalize(parent)
+            .ok()
+            .zip(std::fs::canonicalize(dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    same.then(|| Path::new(".").join(name))
+}
+
+/// Whether two Windows paths are spelled the same, letter case included,
+/// apart from separators, a trailing separator and the `\\?\` prefix that
+/// reading a junction adds.
+fn same_spelling(a: &Path, b: &Path) -> bool {
+    let spelling = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        text.trim_end_matches('\\').to_string()
+    };
+    spelling(a) == spelling(b)
 }
 
 /// A pre-junction Windows alias: a regular file holding the target path.
@@ -595,6 +773,26 @@ mod tests {
 
     fn npm_test_backend() -> Arc<dyn Backend> {
         Arc::new(crate::backend::npm::test_backend("happy", None, None))
+    }
+
+    #[test]
+    fn same_spelling_ignores_only_prefix_and_separators() {
+        let dir = Path::new(r"C:\Users\me\AppData\Local\mise\installs\node");
+        for same in [
+            r"\\?\C:\Users\me\AppData\Local\mise\installs\node",
+            r"C:\Users\me\AppData\Local\mise\installs\node\",
+            "C:/Users/me/AppData/Local/mise/installs/node",
+        ] {
+            assert!(same_spelling(Path::new(same), dir), "{same}");
+        }
+        // Left to canonicalize: a case-sensitive directory keeps these apart.
+        for other in [
+            r"C:\Users\me\AppData\Local\mise\installs\Node",
+            r"C:\Users\me\AppData\Local\mise\installs\node2",
+            r"\\?\UNC\server\share\installs\node",
+        ] {
+            assert!(!same_spelling(Path::new(other), dir), "{other}");
+        }
     }
 
     /// A backend whose name no other test shares. The incomplete marker lives
@@ -623,6 +821,44 @@ mod tests {
     fn interrupted_install(backend: &Arc<dyn Backend>, v: &str) -> Result<InterruptedInstall> {
         install_state::mark_incomplete(backend.ba(), v)?;
         Ok(InterruptedInstall(backend.ba().clone(), v.to_string()))
+    }
+
+    #[test]
+    fn any_within_ignores_how_a_root_is_spelled() {
+        let paths = [PathBuf::from("/opt/mise/installs/rust")];
+        assert!(any_within(
+            &paths,
+            Path::new("/opt/other/../mise/installs/rust")
+        ));
+        assert!(!any_within(&paths, Path::new("/opt/mise/installs/ruby")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_symlinks_in_dir_keeps_links_to_installations_it_may_not_see() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let tool_dir = root.path().join("tool");
+        let home = root.path().join("home");
+        fs::create_dir_all(&tool_dir)?;
+        fs::create_dir_all(home.join("install"))?;
+        make_symlink_or_file(&home.join("install"), &root.path().join("tool-abcdefgh"))?;
+        let slot = tool_dir.join("1.0.0");
+        make_symlink_or_file(Path::new("../tool-abcdefgh"), &slot)?;
+
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o000))?;
+        // Root can look anyway.
+        let hidden = home.join("install").try_exists().is_err();
+        let missing = missing_symlinks_in_dir(&tool_dir);
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755))?;
+        if hidden {
+            assert_eq!(missing?, Vec::<PathBuf>::new());
+        }
+
+        fs::remove_dir(home.join("install"))?;
+        assert_eq!(missing_symlinks_in_dir(&tool_dir)?, vec![slot]);
+        Ok(())
     }
 
     #[test]

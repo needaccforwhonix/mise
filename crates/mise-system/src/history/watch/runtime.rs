@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{Result, bail};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+use notify_debouncer_full::{Config, DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -36,6 +36,11 @@ use mise_util::lock_file::LockFile;
 /// How long the debouncer coalesces raw filesystem events before they reach
 /// the scheduler, which applies the configured quiet period on top.
 const COALESCE: Duration = Duration::from_millis(500);
+/// An autosave of files the previous autosave changed, while that one is
+/// younger than this and not yet published, replaces it: a run of edits to
+/// one file is one checkpoint. Matches the default `sync_interval`, so an
+/// edit session folds until it is published.
+const FOLD_WINDOW: Duration = Duration::from_secs(5 * 60);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 /// What a final capture does with throttled files: everything live when
@@ -199,13 +204,13 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<DebounceEventResult>();
     let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
-        COALESCE,
-        None,
+        Config::default()
+            .with_timeout(COALESCE)
+            .with_notify_config(notify::Config::default()),
         move |result| {
             let _ = tx.send(result);
         },
         NoCache,
-        notify::Config::default(),
     )?;
     let mut installed = match install(&mut debouncer, &[], &state.plan.anchors, &mut capture) {
         Ok(installed) if !installed.is_empty() => installed,
@@ -381,8 +386,49 @@ pub async fn run(opts: WatchOptions) -> Result<i32> {
                         }
                     }
                     Err(errors) => {
+                        let mut health_changed = false;
                         for err in errors {
                             capture.out.emit("error", &format!("watch error: {err}"), json!({ "message": err.to_string() }));
+                            // a recursive watch whose root was installed can
+                            // still miss a subdirectory: the failure only
+                            // arrives here, so it is kept as degraded
+                            // coverage until the watches are reinstalled
+                            if !err.paths.is_empty() {
+                                let paths = err.paths.iter().map(display_path).collect::<Vec<_>>().join(", ");
+                                let recovery = if intervals.reconcile.is_some() {
+                                    "reconciliation still saves it"
+                                } else {
+                                    "changes there can be missed until the watches are reinstalled"
+                                };
+                                let message = format!("{PARTIAL_WATCH}{paths}: {err}; {recovery}");
+                                // the owner is the deepest installed anchor covering the path
+                                let owner = err
+                                    .paths
+                                    .iter()
+                                    .filter_map(|path| {
+                                        installed
+                                            .iter()
+                                            .filter(|a| match a.mode {
+                                                Mode::Recursive => path.starts_with(&a.path),
+                                                // a flat watch owns only errors about its own root
+                                                Mode::Flat => *path == a.path,
+                                            })
+                                            .max_by_key(|a| a.path.components().count())
+                                    })
+                                    .next();
+                                if let Some(owner) = owner
+                                    && !capture.partial_watch.iter().any(|(a, m)| a == owner && *m == message)
+                                {
+                                    capture.partial_watch.push((owner.clone(), message.clone()));
+                                }
+                                if !capture.health.watcher.degraded.contains(&message) {
+                                    capture.health.watcher.degraded.push(message);
+                                    health_changed = true;
+                                }
+                            }
+                        }
+                        if health_changed {
+                            capture.write_health();
                         }
                     }
                 }
@@ -1449,6 +1495,10 @@ fn reinstall(
     install(debouncer, &[], wanted, capture)
 }
 
+/// Opens the degraded-coverage message for a recursive watch that was
+/// installed for its root but missed paths below it.
+const PARTIAL_WATCH: &str = "part of the watch could not be set up: ";
+
 fn install(
     debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
     installed: &[Anchor],
@@ -1456,10 +1506,23 @@ fn install(
     capture: &mut Capture,
 ) -> Result<Vec<Anchor>> {
     let mut current: Vec<Anchor> = vec![];
+    // a retained anchor is not watched again, so a subdirectory it failed to
+    // register stays unwatched: its warning has to outlive this install
     capture.health.watcher.degraded.clear();
+    let previous = std::mem::take(&mut capture.partial_watch);
     for anchor in installed {
         if wanted.contains(anchor) {
             current.push(anchor.clone());
+            // a warning belongs to the exact anchor that missed the path, so
+            // a similarly named or enclosing anchor never keeps it alive
+            for (owner, message) in &previous {
+                if owner == anchor {
+                    capture.partial_watch.push((owner.clone(), message.clone()));
+                    if !capture.health.watcher.degraded.contains(message) {
+                        capture.health.watcher.degraded.push(message.clone());
+                    }
+                }
+            }
         } else if let Err(err) = debouncer.unwatch(&anchor.path) {
             debug!("history watch: unwatch {}: {err}", anchor.path.display());
         }
@@ -1549,6 +1612,10 @@ struct Capture {
     /// Why the last attempt did not run, while a retry is pending.
     retry_kind: Option<Attempt>,
     anchor_ids: std::collections::BTreeMap<PathBuf, file_id::FileId>,
+    /// The recursive anchor that failed to register something below its root,
+    /// with the degraded message that produced; kept until that exact anchor
+    /// is reinstalled or removed.
+    partial_watch: Vec<(Anchor, String)>,
 }
 
 impl Capture {
@@ -1591,6 +1658,7 @@ impl Capture {
             retry_at: None,
             retry_kind: None,
             anchor_ids: Default::default(),
+            partial_watch: Vec::new(),
             sync: SyncPlan::from_settings(&Settings::get(), Instant::now()),
             describe_next: std::collections::VecDeque::new(),
         }
@@ -1658,6 +1726,7 @@ impl Capture {
             };
         let mut draft = Draft::new(Trigger::Edit);
         draft.held = held.to_vec();
+        draft.fold_within = Some(FOLD_WINDOW);
         let result = self.store.attempt(tracked, draft);
         drop(operation);
         match result {
@@ -1667,6 +1736,10 @@ impl Capture {
                     plan.saved(Instant::now());
                 }
                 if describe_command::configured().is_some() {
+                    // a folded checkpoint keeps the number of the one it
+                    // replaced, which is no longer in history to describe
+                    self.describe_next
+                        .retain(|queued| queued.id != entry.id || queued.commit == entry.commit);
                     self.describe_next.push_back((*entry).clone());
                     if self.describe_next.len() > DESCRIBE_QUEUE
                         && let Some(skipped) = self.describe_next.pop_front()

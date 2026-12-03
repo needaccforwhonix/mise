@@ -70,23 +70,23 @@ is active.
 Each built-in provider supplies default sources, outputs, and an install
 command:
 
-| Provider        | Sources                                                | Tracked output                   | Default command                                                  |
-| --------------- | ------------------------------------------------------ | -------------------------------- | ---------------------------------------------------------------- |
-| `npm`           | `package.json`, `package-lock.json`                    | `node_modules/`                  | `npm install`                                                    |
-| `yarn`          | `package.json`, `yarn.lock`                            | `node_modules/`                  | `yarn install`                                                   |
-| `pnpm`          | `package.json`, `pnpm-lock.yaml`                       | `node_modules/`                  | `pnpm install`                                                   |
-| `bun`           | `package.json`, `bun.lock` or `bun.lockb`              | `node_modules/`                  | `bun install`                                                    |
-| `deno`          | `deno.json`, `deno.jsonc`, `package.json`, `deno.lock` | Optional `node_modules/`         | `deno install`                                                   |
-| `aube`          | `package.json`, `aube-lock.yaml`                       | `node_modules/`                  | `aube install`                                                   |
-| `go`            | `go.mod`, `go.sum`                                     | Optional `vendor/`               | `go mod vendor` if `vendor/` exists, otherwise `go mod download` |
-| `pip`           | `requirements.txt`                                     | Optional `.venv/`                | `pip install -r requirements.txt`                                |
-| `poetry`        | `pyproject.toml`, `poetry.lock`                        | Optional `.venv/`                | `poetry install`                                                 |
-| `uv`            | `pyproject.toml`, `uv.lock`                            | Optional `.venv/`                | `uv sync`                                                        |
-| `bundler`       | `Gemfile`, `Gemfile.lock`                              | Optional `vendor/bundle/`        | `bundle install`                                                 |
-| `composer`      | `composer.json`, `composer.lock`                       | `vendor/`                        | `composer install`                                               |
-| `dart`          | `pubspec.yaml`, `pubspec.lock`                         | `.dart_tool/package_config.json` | `dart pub get`                                                   |
-| `flutter`       | `pubspec.yaml`, `pubspec.lock`                         | `.dart_tool/package_config.json` | `flutter pub get`                                                |
-| `git-submodule` | `.gitmodules`                                          | Declared submodule directories   | `git submodule update --init --recursive`                        |
+| Provider        | Sources                                                                                                           | Tracked output                   | Default command                                                  |
+| --------------- | ----------------------------------------------------------------------------------------------------------------- | -------------------------------- | ---------------------------------------------------------------- |
+| `npm`           | `package.json`, `package-lock.json`                                                                               | `node_modules/`                  | `npm install`                                                    |
+| `yarn`          | `package.json`, `yarn.lock`                                                                                       | `node_modules/`                  | `yarn install`                                                   |
+| `pnpm`          | `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, workspace members' `package.json`                        | `node_modules/`                  | `pnpm install`                                                   |
+| `bun`           | `package.json`, `bun.lock` or `bun.lockb`                                                                         | `node_modules/`                  | `bun install`                                                    |
+| `deno`          | `deno.json`, `deno.jsonc`, `package.json`, `deno.lock`                                                            | Optional `node_modules/`         | `deno install`                                                   |
+| `aube`          | `package.json`, `aube-lock.yaml`, `aube-workspace.yaml`, `pnpm-workspace.yaml`, workspace members' `package.json` | `node_modules/`                  | `aube install`                                                   |
+| `go`            | `go.mod`, `go.sum`                                                                                                | Optional `vendor/`               | `go mod vendor` if `vendor/` exists, otherwise `go mod download` |
+| `pip`           | `requirements.txt`                                                                                                | Optional `.venv/`                | `pip install -r requirements.txt`                                |
+| `poetry`        | `pyproject.toml`, `poetry.lock`                                                                                   | Optional `.venv/`                | `poetry install`                                                 |
+| `uv`            | `pyproject.toml`, `uv.lock`, workspace members' `pyproject.toml`                                                  | Optional `.venv/`                | `uv sync`                                                        |
+| `bundler`       | `Gemfile`, `Gemfile.lock`                                                                                         | Optional `vendor/bundle/`        | `bundle install`                                                 |
+| `composer`      | `composer.json`, `composer.lock`                                                                                  | `vendor/`                        | `composer install`                                               |
+| `dart`          | `pubspec.yaml`, `pubspec.lock`                                                                                    | `.dart_tool/package_config.json` | `dart pub get`                                                   |
+| `flutter`       | `pubspec.yaml`, `pubspec.lock`                                                                                    | `.dart_tool/package_config.json` | `flutter pub get`                                                |
+| `git-submodule` | `.gitmodules`                                                                                                     | Declared submodule directories   | `git submodule update --init --recursive`                        |
 
 A provider is active only when its required project input exists. Most need
 their lockfile; the exceptions are `go` (`go.mod`), `pip` (`requirements.txt`),
@@ -99,6 +99,12 @@ following a successful run. This supports package managers that install outside
 the project by default. The `pip` provider does not create or select a virtual
 environment: set up [Python virtualenv activation](/lang/python.html#automatic-virtualenv-activation)
 first if pip should install into `.venv`.
+
+The `bundler` provider also tracks which `ruby` its environment resolves.
+Gems, and vendored gems under `vendor/bundle/ruby/<ABI>/` in particular, belong
+to one Ruby, so `bundler` is stale when the project switches Ruby, whether
+through `mise.toml`, `.tool-versions`, `.ruby-version`, or
+`MISE_RUBY_VERSION`, even if `Gemfile.lock` is unchanged.
 
 The default commands are ordinary installs, not necessarily frozen-lockfile
 installs. To require npm's clean install from the lockfile, override `run`:
@@ -243,7 +249,7 @@ In an [activated shell](/shell-setup.html), mise warns when an `auto = true`
 provider is stale, naming each provider and the reason:
 
 ```text
-mise WARN  deps: npm (package-lock.json changed) — run `mise deps`
+mise WARN  deps: npm (package-lock.json changed); run `mise deps`
 ```
 
 To turn the warning off, set
