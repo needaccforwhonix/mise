@@ -1,5 +1,39 @@
 # Changelog
 
+## [2026.12.3](https://github.com/jdx/mise/releases/tag/v2026.12.3) - 2026-12-03
+
+### 🚀 Features
+
+- **(audit)** check every monorepo project with --monorepo and skip global tools with --no-global by @jdx in [#16437](https://github.com/jdx/mise/pull/16437)
+- **(config)** add preuninstall and postuninstall hooks by @jdx in [#16441](https://github.com/jdx/mise/pull/16441)
+- **(npm)** verify provenance through an authenticated npm registry mirror by @jdx in [#16450](https://github.com/jdx/mise/pull/16450)
+- **(task)** expose MISE_AFFECTED and the affected revisions to tasks by @jdx in [#16425](https://github.com/jdx/mise/pull/16425)
+
+### 🐛 Bug Fixes
+
+- **(activate)** stop unknown commands waiting on version lookups by @jdx in [#16427](https://github.com/jdx/mise/pull/16427)
+- **(backend)** extract GitLab archives whose link name has no extension by @jdx in [#16433](https://github.com/jdx/mise/pull/16433)
+- **(dotfiles)** say that deciding the last conflict pulls every incoming change by @jdx in [#16430](https://github.com/jdx/mise/pull/16430)
+- **(install)** don't leave zip directories owner-only when they have no archive entry by @jdx in [#16438](https://github.com/jdx/mise/pull/16438)
+- **(task)** run cached tasks when the state and cache dirs are read-only by @jdx in [#16426](https://github.com/jdx/mise/pull/16426)
+- **(task)** resolve monorepo tasks for task-backed daemons by @jdx in [#16429](https://github.com/jdx/mise/pull/16429)
+
+### 🚜 Refactor
+
+- **(skills)** move skill linking out of packslip.rs by @jdx in [#16428](https://github.com/jdx/mise/pull/16428)
+
+### ⚡ Performance
+
+- **(install)** open each Windows alias junction once when listing versions by @jdx in [#16422](https://github.com/jdx/mise/pull/16422)
+
+### 📦 Registry
+
+- drop third-party asdf plugin backends by @jdx in [#16424](https://github.com/jdx/mise/pull/16424)
+
+### Chore
+
+- **(release)** keep a crates.io lookup timeout from failing release-plz by @jdx in [#16413](https://github.com/jdx/mise/pull/16413)
+
 ## [2026.12.2](https://github.com/jdx/mise/releases/tag/v2026.12.2) - 2026-12-03
 
 ### 🚀 Features
